@@ -1,0 +1,54 @@
+{
+  "version": 2,
+  "peak_count": 1,
+  "peaks": [
+    {
+      "index": 0,
+      "type": "skewed_peak",
+      "display_name": "Skewed peak (split Gaussian)",
+      "amplitude": 1.0,
+      "center": 0.5,
+      "sigma_left": 0.08,
+      "sigma_right": 0.12,
+      "skew": "forward",
+      "left_half_width": 0.09419280180123797,
+      "right_half_width": 0.14128920270185696,
+      "fwhm": 0.23548200450309495
+    }
+  ],
+  "background_feature_count": 3,
+  "background_features": [
+    {
+      "region_index": 0,
+      "region_start": -1.5,
+      "region_end": 1.5,
+      "index": 0,
+      "type": "asymptotic_rise",
+      "display_name": "Asymptotic rise",
+      "amplitude": 1.0,
+      "rate": 5.0
+    },
+    {
+      "region_index": 0,
+      "region_start": -1.5,
+      "region_end": 1.5,
+      "index": 1,
+      "type": "polynomial",
+      "display_name": "Polynomial",
+      "coefficients": [
+        0.0,
+        0.5
+      ]
+    },
+    {
+      "region_index": 0,
+      "region_start": -1.5,
+      "region_end": 1.5,
+      "index": 2,
+      "type": "exp_rise",
+      "display_name": "Exponential rise",
+      "amplitude": 0.1,
+      "rate": 0.4
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+fit_label,model_name,hue_column,hue_value,equation,residual_std,dof,fit_method,parameters
+Fit 1: Constant (average),Constant (average),,,y = c (mean of y),0.010330384448013572,99.0,analytical_mean,c=2.007965932

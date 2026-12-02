@@ -1,0 +1,40 @@
+{
+  "version": 2,
+  "peak_count": 1,
+  "peaks": [
+    {
+      "index": 0,
+      "type": "gaussian_peak",
+      "display_name": "Symmetric peak (Gaussian)",
+      "amplitude": 1.0,
+      "center": 0.5,
+      "sigma": 0.05,
+      "fwhm": 0.11774100225154747
+    }
+  ],
+  "background_feature_count": 2,
+  "background_features": [
+    {
+      "region_index": 0,
+      "region_start": -1.5,
+      "region_end": 1.5,
+      "index": 0,
+      "type": "exp_decay",
+      "display_name": "Exponential decay",
+      "amplitude": 1.0,
+      "rate": 1.7,
+      "shift": 0.0
+    },
+    {
+      "region_index": 0,
+      "region_start": -1.5,
+      "region_end": 1.5,
+      "index": 1,
+      "type": "exp_rise",
+      "display_name": "Exponential rise",
+      "amplitude": 0.1,
+      "rate": 1.0,
+      "shift": 1.5
+    }
+  ]
+}

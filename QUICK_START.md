@@ -51,6 +51,9 @@ anasens --help
 Typical output includes commands like:
 
 - `gui` (opens the Qt application shell)
+- `tune_snip` (runs the lightweight SNIP tuning utility on one curve file)
+- `tune_rolling_ball` (runs the rolling-ball tuning utility on one curve file)
+- `tune_baseline` (runs baseline tuning with method selection: `snip` or `rolling_ball`)
 
 ### Example A: launching full pipeline from GUI entrypoint
 
@@ -66,7 +69,37 @@ Then click **Run Full Pipeline** in the launcher window.
 anasens gui --help
 ```
 
-### Example C: common developer loop
+### Example C: tuning baseline settings on one curve
+
+```bash
+anasens tune_snip --settings-json standard_settings.JSON
+```
+
+If you omit the curve path, a file picker opens. You can also pass the file explicitly:
+
+```bash
+anasens tune_snip path\to\your_curve.csv --settings-json standard_settings.JSON
+```
+
+You can also sweep explicit parameter values:
+
+```bash
+anasens tune_snip path\to\your_curve.csv --settings-json standard_settings.JSON --baseline-expected-fwhm 15,25,35
+```
+
+Rolling-ball tuning uses half-window values (`0` means auto window selection):
+
+```bash
+anasens tune_rolling_ball path\to\your_curve.csv --settings-json standard_settings.JSON --rolling-ball-half-window 0,15,30
+```
+
+Unified baseline tuning lets you choose method directly:
+
+```bash
+anasens tune_baseline path\to\your_curve.csv --baseline-method rolling_ball --baseline-values 0,20,40 --settings-json standard_settings.JSON
+```
+
+### Example D: common developer loop
 
 ```bash
 python -m pip install -e .[dev]

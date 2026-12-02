@@ -49,17 +49,25 @@ class PreprocessConfig:
             beginning of each scan before processing.
         cut_end_points: Number of data points to discard from the end
             of each scan before processing.
+        post_cut_start_points: Number of data points to discard from the
+            beginning of each scan after preprocessing and before peak
+            finding.
+        post_cut_end_points: Number of data points to discard from the
+            end of each scan after preprocessing and before peak finding.
         smooth_window_length: Savitzky-Golay filter window length
             (must be odd; automatically enforced at runtime).
         smooth_polyorder: Savitzky-Golay polynomial order.  Must be
             less than ``smooth_window_length``.
         baseline_algo: Baseline subtraction algorithm identifier.
-            ``"snip"`` uses pybaselines SNIP; ``"moving_average"`` uses
-            the Ekidna moving-average implementation.
+            ``"snip"`` uses pybaselines SNIP; ``"rolling_ball"`` uses
+            pybaselines rolling-ball baseline correction;
+            ``"moving_average"`` uses the Ekidna moving-average
+            implementation.
         baseline_snip_expected_fwhm: Expected full-width at half-maximum
             of peaks for the SNIP estimator (arbitrary units).
-        baseline_snip_window_size: Half-window size passed to the SNIP
-            ``max_half_window`` parameter.
+        baseline_rolling_ball_half_window: Half-window for pybaselines
+            rolling-ball baseline correction.
+            Use ``0`` to let pybaselines auto-select the window.
         baseline_moving_average_window_size: Rolling window width for
             the Ekidna moving-average baseline.
         baseline_moving_average_forward: Direction of the rolling
@@ -71,15 +79,17 @@ class PreprocessConfig:
     # ── Cut stage ────────────────────────────────────────────────────────
     cut_start_points: int = 0   # Points removed from scan start.
     cut_end_points: int = 0     # Points removed from scan end.
+    post_cut_start_points: int = 0  # Post-preprocess points removed from scan start.
+    post_cut_end_points: int = 0    # Post-preprocess points removed from scan end.
 
     # ── Smoothing stage ──────────────────────────────────────────────────
     smooth_window_length: int = 17  # SG window; coerced to odd at runtime.
     smooth_polyorder: int = 3       # SG polynomial order < window_length.
 
     # ── Baseline stage ───────────────────────────────────────────────────
-    baseline_algo: str = "snip"                     # "snip" or "moving_average".
+    baseline_algo: str = "snip"                     # "snip", "rolling_ball", or "moving_average".
     baseline_snip_expected_fwhm: int = 35           # SNIP peak FWHM estimate.
-    baseline_snip_window_size: int = 10             # SNIP half-window.
+    baseline_rolling_ball_half_window: int = 0      # Rolling-ball half-window; 0 means auto.
     baseline_moving_average_window_size: int = 10   # MA rolling window.
     baseline_moving_average_forward: bool = True    # MA forward pass flag.
     baseline_moving_average_max_iter: int = 1000    # MA convergence cap.
@@ -96,18 +106,39 @@ class VisualizationConfig:
         pairplot: Render seaborn pairplot and peak-coordinate density
             scatter for the extracted-parameter table.
         drift_2d: Render 2-D potential-vs-current scatter coloured by
-            scan order to visualise measurement drift.
+            sweep index to visualise measurement drift.
         drift_1d: Render dual-axis line plot of peak potential and
-            peak current vs scan order.
+            peak current vs sweep index.
         overlay_scans: Render all scans in one measurement overlaid on
             a single axes with peak markers.
     """
 
     pairplot: bool = True                 # Seaborn pairplot + density scatter.
-    drift_2d: bool = True                 # 2-D drift scatter coloured by scan order.
+    drift_2d: bool = True                 # 2-D drift scatter coloured by sweep index.
     drift_1d: bool = True                 # Dual-axis drift line plot.
     overlay_scans: bool = True            # All-scans overlay with peak markers.
     preprocessing_overview: bool = True   # Side-by-side raw/smoothed/baseline + corrected.
+
+
+@dataclass(slots=True)
+class PeakTagWindowConfig:
+    """One named peak-tagging window in potential space.
+
+    Peaks with ``peak_potentials`` inside ``[min_location, max_location]``
+    are candidates for this window.
+    """
+
+    name: str
+    min_location: float
+    max_location: float
+
+
+@dataclass(slots=True)
+class PeakTaggingConfig:
+    """Configuration for optional peak-group tagging."""
+
+    enabled: bool = False
+    windows: list[PeakTagWindowConfig] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -130,6 +161,7 @@ class PipelineConfig:
             implementation is used.
         preprocess: Preprocessing stage parameters.
         visualization: Flags selecting which plots to render.
+            peak_tagging: Optional peak-group tagging configuration.
     """
 
     input_path: Path                    # Resolved at launch from GUI/CLI.
@@ -138,3 +170,4 @@ class PipelineConfig:
     input_source: InputSource = "legacy_csv"
     preprocess: PreprocessConfig = field(default_factory=PreprocessConfig)
     visualization: VisualizationConfig = field(default_factory=VisualizationConfig)
+    peak_tagging: PeakTaggingConfig = field(default_factory=PeakTaggingConfig)

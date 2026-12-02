@@ -135,6 +135,56 @@ class FitService:
         )
         return self._fit_model(x_values, y_values, prepared_model)
 
+    def fit_constant_average(self, x_values: np.ndarray, y_values: np.ndarray) -> FittingResult:
+        """Fit a constant model using the arithmetic mean of y-values.
+
+        Args:
+            x_values: One-dimensional x-axis values.
+            y_values: One-dimensional y-axis values.
+
+        Returns:
+            A fitting result with one parameter ``c`` where ``y = c``.
+        """
+        x_numeric = np.asarray(x_values, dtype=float)
+        y_numeric = np.asarray(y_values, dtype=float)
+
+        if x_numeric.size == 0 or y_numeric.size == 0:
+            raise ValueError("Constant/average fit requires at least one data point.")
+
+        constant_value = float(np.mean(y_numeric))
+
+        def constant_function(x_data: np.ndarray, c_value: float) -> np.ndarray:
+            x_array = np.asarray(x_data, dtype=float)
+            return np.full(x_array.shape, float(c_value), dtype=float)
+
+        residuals = y_numeric - constant_value
+        dof = float(max(len(y_numeric) - 1, 1))
+        residual_std = float(np.sqrt(max(np.sum(np.square(residuals)) / dof, 0.0)))
+
+        fitted_x = np.linspace(np.min(x_numeric), np.max(x_numeric), 400)
+        fitted_y = constant_function(fitted_x, constant_value)
+
+        if y_numeric.size > 1:
+            variance = float(np.var(y_numeric, ddof=1))
+            covariance = np.asarray([[variance / y_numeric.size]], dtype=float)
+        else:
+            covariance = np.asarray([[np.nan]], dtype=float)
+
+        return FittingResult(
+            model_name="Constant (average)",
+            parameter_names=["c"],
+            parameter_values=np.asarray([constant_value], dtype=float),
+            fitted_x=fitted_x,
+            fitted_y=fitted_y,
+            display_equation="y = c (mean of y)",
+            model_function=constant_function,
+            covariance=covariance,
+            residual_std=residual_std,
+            dof=dof,
+            fit_method="analytical_mean",
+            extras={"residuals": residuals},
+        )
+
     def fit_custom_latex(
         self,
         x_values: np.ndarray,

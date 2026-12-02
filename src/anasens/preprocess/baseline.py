@@ -4,6 +4,9 @@ Two algorithms are supported, selected via the ``algo`` argument:
 
 * ``"snip"`` — SNIP (Statistics-sensitive Non-linear Iterative Peak-clipping)
   via :mod:`pybaselines`.  Robust for SWV scans with well-separated peaks.
+* ``"rolling_ball"`` — Rolling-ball baseline correction via
+    :mod:`pybaselines`. Useful when broad baseline structure is better
+    captured morphologically.
 * ``"moving_average"`` — iterative moving-average subtraction via :mod:`Ekidna`.
   Suited to asymmetric baselines or longer scans.
 
@@ -13,7 +16,9 @@ array itself so both can be stored in the processed sweep DataFrame.
 
 import Ekidna as ek
 import numpy as np
+import pandas as pd
 from pybaselines import Baseline
+from typing import Optional
 
 
 def baseline_subtraction(
@@ -21,7 +26,7 @@ def baseline_subtraction(
     current: np.ndarray,
     algo: str = "snip",
     snip_expected_fwhm: int = 35,
-    snip_window_size: int = 10,
+    rolling_ball_half_window: Optional[int] = None,
     moving_average_window_size: int = 10,
     moving_average_forward: bool = True,
     moving_average_max_iter: int = 1000,
@@ -32,10 +37,13 @@ def baseline_subtraction(
         potential: 1-D potential array (V) for the scan.  Required by the
             pybaselines SNIP estimator as the x-axis data.
         current: 1-D smoothed current array (A or nA) to be corrected.
-        algo: Algorithm selector.  ``"snip"`` or ``"moving_average"``.
-        snip_expected_fwhm: Approximate FWHM of peaks in data-point units,
-            used by the SNIP estimator to set its internal filter scale.
-        snip_window_size: Half-window size (``max_half_window``) for SNIP.
+        algo: Algorithm selector.  ``"snip"``, ``"rolling_ball"``, or
+            ``"moving_average"``.
+        snip_expected_fwhm: Approximate FWHM of peaks in data-point units.
+            The value is converted into a half-window estimate and used as
+            the SNIP ``max_half_window`` control.
+        rolling_ball_half_window: Rolling-ball half-window. ``None`` lets
+            pybaselines estimate an appropriate value automatically.
         moving_average_window_size: Rolling window width for Ekidna.
         moving_average_forward: Whether Ekidna uses a forward-direction
             rolling average.
@@ -64,10 +72,14 @@ def baseline_subtraction(
 
     if method == "moving_average":
         # ── Ekidna moving-average path ────────────────────────────────────
-        # Ekidna returns a baseline estimate (and may include an additional
-        # plotting object/output). We only use the baseline array here.
+        # Ekidna expects a pandas Series: its reverse-sweep branch calls
+        # ``current.iloc[::-1]``, which plain numpy arrays do not provide.
+        # Positional slicing and indexing behave identically on a Series
+        # with a default RangeIndex, and the returned baseline is a plain
+        # numpy array either way.
+        series = pd.Series(np.asarray(current, dtype=float))
         result = ek.moving_average_baseline_subtraction(
-            current,
+            series,
             max(1, int(moving_average_window_size)),
             forward=bool(moving_average_forward),
             max_iter=max(1, int(moving_average_max_iter)),
@@ -93,16 +105,27 @@ def baseline_subtraction(
 
         return corrected, baseline
 
+    # ── pybaselines rolling-ball path ───────────────────────────────────
+    if method == "rolling_ball":
+        baseline_fitter = Baseline(x_data=potential)
+        half_window = None if rolling_ball_half_window is None else max(1, int(rolling_ball_half_window))
+        baseline, _ = baseline_fitter.rolling_ball(current, half_window=half_window)
+        return current - baseline, baseline
+
     # ── pybaselines SNIP path (default) ─────────────────────────────────
     # Initialise the Baseline estimator with the potential axis so the
     # estimator can apply x-aware peak-width scaling.
     baseline_fitter = Baseline(x_data=potential)
 
+    # Convert the expected peak width into a conservative half-window estimate.
+    # This is the sole SNIP aggressiveness control.
+    fwhm_half_window = max(1, int(round(float(snip_expected_fwhm) / 2.0)))
+
     # decreasing=True runs the SNIP filter in the conventional
     # decreasing-window mode recommended for peak-containing signals.
     baseline, _ = baseline_fitter.snip(
         current,
-        max_half_window=max(1, int(snip_window_size)),
+        max_half_window=fwhm_half_window,
         decreasing=True,
     )
 

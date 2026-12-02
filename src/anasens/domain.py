@@ -72,9 +72,9 @@ class SweepData:
             ``I_smoothed``, ``baseline``, and ``I_corrected``.
         qualifiers: Free-form metadata dict.  For JSON/pssession sources
             this includes ``MeasurementTitle``, ``Date``, ``SourceTime``,
-            ``MeasurementIndex``, ``CurveIndex``, and ``ScanOrder``.
+            ``sweep`` and ``CurveIndex``.
                 For legacy CSV sources it contains ``Date``,
-            ``Label``, and ``Timestamp``.
+            ``Label``, and ``CurveIndex``.
         extracted_peak_parameters: Dict of numpy arrays produced by
             :func:`~anasens.features.peaks.find_peaks_with_widths`
             and enriched with integrals by the pipeline.
@@ -124,3 +124,16 @@ class Measurement:
     sweeps: list[SweepData]                     # All scans in this session.
     extracted_parameters: pd.DataFrame | None = None  # None until pipeline runs.
     calibration_table: pd.DataFrame | None = None     # None until calibrated.
+
+
+@dataclass(slots=True)
+class MeasurementSummary:
+    """Lightweight post-pipeline summary for one processed measurement.
+
+    The native pipeline uses this record when it only needs to keep the
+    measurement name and extracted-parameter table after saving the full
+    outputs to disk.
+    """
+
+    measurement_name: str
+    extracted_parameters: pd.DataFrame | None = None

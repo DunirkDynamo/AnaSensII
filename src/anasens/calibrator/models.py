@@ -20,6 +20,7 @@ class CalibrationRequest:
     analyte_label: str
     control_label: str
     method: CalibrationMethod
+    peak_height_column: str = "peak_heights"
     match_filters: list[str] = field(default_factory=list)
 
 

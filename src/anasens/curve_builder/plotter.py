@@ -320,7 +320,7 @@ class PlotRenderer:
                 color="#2f3b4c",
                 linestyle="--",
                 linewidth=1.9,
-                label=r"Confidence Band Edge for $\hat{x}_0$",
+                label=r"Prediction Band Edge for $\hat{x}_0$",
                 zorder=3.5,
             )
             self.estimate_axis.plot(
@@ -354,7 +354,7 @@ class PlotRenderer:
             resolution_gap = max(0.05 * (resolution_max - resolution_min), 1e-9)
             self.estimate_axis_twin.set_ylim(resolution_min - resolution_gap, resolution_max + resolution_gap)
 
-        self.estimate_axis.set_title("Estimate Limits and Resolution", fontsize=11.2, pad=12, fontweight="semibold", color=self._colors["text"])
+        self.estimate_axis.set_title("Prediction-Band Estimate Limits and Resolution", fontsize=11.2, pad=12, fontweight="semibold", color=self._colors["text"])
         self.estimate_axis.set_xlabel(r"Hypothetical ($\hat{x}$, $y_{obs}$) Pairs", fontsize=9.8, labelpad=8, color=self._colors["text"])
         self.estimate_axis.set_ylabel(r"Limit on Estimate ($x_0$)", fontsize=9.8, labelpad=8, color=self._colors["text"])
         self.estimate_axis.minorticks_on()

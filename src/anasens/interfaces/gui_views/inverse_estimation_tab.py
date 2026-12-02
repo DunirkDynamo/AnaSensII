@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 import numpy as np
 import pandas as pd
@@ -51,6 +52,7 @@ class InverseEstimationTab(QWidget):
         self._curve_preview_renderer: PlotRenderer | None = None
         self._curve_summary_widget: QPlainTextEdit | None = None
         self._latest_result: InverseEstimationResult | None = None
+        self._active_input_mode: str | None = None
 
         self._build_ui()
 
@@ -70,44 +72,57 @@ class InverseEstimationTab(QWidget):
         inputs_layout.setHorizontalSpacing(10)
         inputs_layout.setVerticalSpacing(10)
 
-        inputs_layout.addWidget(QLabel("Voltammogram folder"), 0, 0)
+        source_note = QLabel("Choose one input workflow: either Voltammogram folder OR Load from table")
+        source_note.setObjectName("subtleBody")
+        source_note.setWordWrap(True)
+        inputs_layout.addWidget(source_note, 0, 0, 1, 3)
+
+        volt_heading = QLabel("Option A: Voltammogram workflow")
+        volt_heading.setObjectName("sectionTitle")
+        inputs_layout.addWidget(volt_heading, 1, 0, 1, 3)
+
+        inputs_layout.addWidget(QLabel("Voltammogram folder"), 2, 0)
         self.voltammogram_folder_edit = QLineEdit(self)
         self.voltammogram_folder_edit.setReadOnly(True)
-        inputs_layout.addWidget(self.voltammogram_folder_edit, 0, 1)
+        inputs_layout.addWidget(self.voltammogram_folder_edit, 2, 1)
         folder_button = QPushButton("Browse")
         folder_button.clicked.connect(self._browse_voltammogram_folder)
-        inputs_layout.addWidget(folder_button, 0, 2)
+        inputs_layout.addWidget(folder_button, 2, 2)
 
-        inputs_layout.addWidget(QLabel("Load from table"), 1, 0)
+        table_heading = QLabel("Option B: Table workflow")
+        table_heading.setObjectName("sectionTitle")
+        inputs_layout.addWidget(table_heading, 3, 0, 1, 3)
+
+        inputs_layout.addWidget(QLabel("Load from table"), 4, 0)
         self.table_path_edit = QLineEdit(self)
         self.table_path_edit.setReadOnly(True)
-        inputs_layout.addWidget(self.table_path_edit, 1, 1)
+        inputs_layout.addWidget(self.table_path_edit, 4, 1)
         table_button = QPushButton("Browse")
         table_button.clicked.connect(self._browse_data_table)
-        inputs_layout.addWidget(table_button, 1, 2)
+        inputs_layout.addWidget(table_button, 4, 2)
 
-        inputs_layout.addWidget(QLabel("Table metric column"), 2, 0)
+        inputs_layout.addWidget(QLabel("Table metric column"), 5, 0)
         self.table_metric_combo = QComboBox(self)
         self.table_metric_combo.setEnabled(False)
-        inputs_layout.addWidget(self.table_metric_combo, 2, 1, 1, 2)
+        inputs_layout.addWidget(self.table_metric_combo, 5, 1, 1, 2)
 
-        inputs_layout.addWidget(QLabel("Measurement metric column"), 3, 0)
+        inputs_layout.addWidget(QLabel("Measurement metric column"), 6, 0)
         self.metric_combo = QComboBox(self)
         self.metric_combo.setEnabled(False)
-        inputs_layout.addWidget(self.metric_combo, 3, 1, 1, 2)
+        inputs_layout.addWidget(self.metric_combo, 6, 1, 1, 2)
 
-        inputs_layout.addWidget(QLabel("Standard curve file"), 4, 0)
+        inputs_layout.addWidget(QLabel("Standard curve file"), 7, 0)
         self.standard_curve_edit = QLineEdit(self)
         self.standard_curve_edit.setReadOnly(True)
-        inputs_layout.addWidget(self.standard_curve_edit, 4, 1)
+        inputs_layout.addWidget(self.standard_curve_edit, 7, 1)
         standard_curve_button = QPushButton("Browse")
         standard_curve_button.clicked.connect(self._browse_standard_curve)
-        inputs_layout.addWidget(standard_curve_button, 4, 2)
+        inputs_layout.addWidget(standard_curve_button, 7, 2)
 
-        inputs_layout.addWidget(QLabel("Regression type"), 5, 0)
+        inputs_layout.addWidget(QLabel("Regression type"), 8, 0)
         self.regression_combo = QComboBox(self)
         self.regression_combo.addItems(["Quantile Regression", "Least Squares Regression"])
-        inputs_layout.addWidget(self.regression_combo, 5, 1, 1, 2)
+        inputs_layout.addWidget(self.regression_combo, 8, 1, 1, 2)
 
         action_row = QHBoxLayout()
         self.run_button = QPushButton("Run Inverse Estimation")
@@ -126,7 +141,7 @@ class InverseEstimationTab(QWidget):
         action_row.addWidget(self.export_button)
         action_row.addStretch(1)
 
-        inputs_layout.addLayout(action_row, 6, 0, 1, 3)
+        inputs_layout.addLayout(action_row, 9, 0, 1, 3)
         layout.addWidget(inputs_card)
 
         self.status_label = QLabel("Load voltammograms and standard curve to begin.")
@@ -183,7 +198,23 @@ class InverseEstimationTab(QWidget):
             ["Name", "Measured Value", "Estimate", "Low Limit", "Upper Limit", "Error"]
         )
         self.results_table.setAlternatingRowColors(True)
+        self.results_table.setVisible(False)
         layout.addWidget(self.results_table, 1)
+
+    def _set_active_input_mode(self, mode: str | None) -> None:
+        """Lock metric selectors so only the active workflow input is editable."""
+        self._active_input_mode = mode
+        if mode == "voltammogram":
+            self.metric_combo.setEnabled(self.metric_combo.count() > 0)
+            self.table_metric_combo.setEnabled(False)
+            return
+        if mode == "table":
+            self.table_metric_combo.setEnabled(self.table_metric_combo.count() > 0)
+            self.metric_combo.setEnabled(False)
+            return
+
+        self.metric_combo.setEnabled(False)
+        self.table_metric_combo.setEnabled(False)
 
     def _browse_voltammogram_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select Folder with Voltammogram Pickles")
@@ -198,11 +229,15 @@ class InverseEstimationTab(QWidget):
 
         self._voltammograms = voltammograms
         self.voltammogram_folder_edit.setText(folder)
+        self._set_active_input_mode("voltammogram")
+        self._modified_table_section.setVisible(False)
+        self.results_table.setVisible(False)
+        self._export_modified_table_button.setEnabled(False)
 
         columns = list(voltammograms[0].calibration_table.columns)
         self.metric_combo.clear()
         self.metric_combo.addItems(columns)
-        self.metric_combo.setEnabled(True)
+        self._set_active_input_mode("voltammogram")
         self.status_label.setText(f"Loaded {len(voltammograms)} voltammogram object(s).")
         self._refresh_run_enabled_state()
 
@@ -235,6 +270,9 @@ class InverseEstimationTab(QWidget):
 
         self._loaded_table = frame.copy()
         self.table_path_edit.setText(file_path)
+        self._set_active_input_mode("table")
+        self.results_table.setVisible(False)
+        self.export_button.setEnabled(False)
         self._populate_data_table_preview(frame)
         self._data_table_section.setVisible(True)
         self._populate_table_column_selector(frame)
@@ -260,7 +298,10 @@ class InverseEstimationTab(QWidget):
         """Populate the column dropdown used for inverse estimation on a loaded table."""
         self.table_metric_combo.clear()
         self.table_metric_combo.addItems([str(column) for column in frame.columns.tolist()])
-        self.table_metric_combo.setEnabled(self.table_metric_combo.count() > 0)
+        if self._active_input_mode == "table":
+            self.table_metric_combo.setEnabled(self.table_metric_combo.count() > 0)
+        else:
+            self.table_metric_combo.setEnabled(False)
 
     def _browse_standard_curve(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
@@ -319,6 +360,9 @@ class InverseEstimationTab(QWidget):
         self._latest_result = result
         self._populate_results_table(result)
         self.export_button.setEnabled(True)
+        self.results_table.setVisible(True)
+        self._modified_table_section.setVisible(False)
+        self._export_modified_table_button.setEnabled(False)
         self.status_label.setText(f"Completed {len(result.rows)} inverse estimate row(s).")
 
     def _run_table_inversion(self) -> None:
@@ -384,6 +428,8 @@ class InverseEstimationTab(QWidget):
         self._populate_modified_table_preview(modified_table)
         self._modified_table_section.setVisible(True)
         self._export_modified_table_button.setEnabled(True)
+        self.results_table.setVisible(False)
+        self.export_button.setEnabled(False)
         self.status_label.setText(f"Completed table inversion for column '{column_name}'.")
 
     def _populate_modified_table_preview(self, frame: pd.DataFrame) -> None:
@@ -582,19 +628,21 @@ class InverseEstimationTab(QWidget):
         if self._standard_curve is None:
             return
 
+        conc_std_min = getattr(self._standard_curve, "conc_std_min", None)
+        conc_std_max = getattr(self._standard_curve, "conc_std_max", None)
         conc_est_min = getattr(self._standard_curve, "conc_est_min", None)
         conc_est_max = getattr(self._standard_curve, "conc_est_max", None)
         y_est_min = getattr(self._standard_curve, "y_est_min", None)
         y_est_max = getattr(self._standard_curve, "y_est_max", None)
 
-        if y_est_min is None and conc_est_min is not None:
+        if y_est_min is None and conc_std_min is not None:
             try:
-                y_est_min = float(np.asarray(self._standard_curve.predict(float(conc_est_min)), dtype=float).reshape(-1)[0])
+                y_est_min = float(np.asarray(self._standard_curve.upper_pred_edge(float(conc_std_min)), dtype=float).reshape(-1)[0])
             except Exception:
                 y_est_min = None
-        if y_est_max is None and conc_est_max is not None:
+        if y_est_max is None and conc_std_max is not None:
             try:
-                y_est_max = float(np.asarray(self._standard_curve.predict(float(conc_est_max)), dtype=float).reshape(-1)[0])
+                y_est_max = float(np.asarray(self._standard_curve.lower_pred_edge(float(conc_std_max)), dtype=float).reshape(-1)[0])
             except Exception:
                 y_est_max = None
 
@@ -602,16 +650,16 @@ class InverseEstimationTab(QWidget):
             return
 
         axis = renderer.axis
-        guide_color = "#22d3ee"
+        est_color = "#f472b6"
         y_bottom, _ = axis.get_ylim()
 
-        # Horizontal dashed guides: measurement range in signal space.
+        # Estimation-range signal thresholds from prediction-band edge crossings.
         axis.hlines(
             [float(y_est_min), float(y_est_max)],
             xmin=float(min(conc_est_min, conc_est_max)),
             xmax=float(max(conc_est_min, conc_est_max)),
-            colors=guide_color,
-            linestyles="--",
+            colors=est_color,
+            linestyles=":",
             linewidth=1.8,
             alpha=0.95,
             zorder=4,
@@ -621,8 +669,11 @@ class InverseEstimationTab(QWidget):
         axis.vlines(
             [float(conc_est_min), float(conc_est_max)],
             ymin=float(y_bottom),
-            ymax=[float(y_est_max), float(y_est_max)],
-            colors=guide_color,
+            ymax=[
+                float(max(y_est_min, y_est_max)),
+                float(max(y_est_min, y_est_max)),
+            ],
+            colors=est_color,
             linestyles=":",
             linewidth=1.8,
             alpha=0.95,
@@ -630,14 +681,36 @@ class InverseEstimationTab(QWidget):
         )
 
         handles, labels = axis.get_legend_handles_labels()
-        if "Measurement Range" not in labels:
-            handles.append(Line2D([0], [0], color=guide_color, linestyle="--", linewidth=1.8))
-            labels.append("Measurement Range")
-        if "Estimation Range" not in labels:
-            handles.append(Line2D([0], [0], color=guide_color, linestyle=":", linewidth=1.8))
-            labels.append("Estimation Range")
+        if "Estimation Region" not in labels:
+            handles.append(Line2D([0], [0], color=est_color, linestyle=":", linewidth=1.8))
+            labels.append("Estimation Region")
 
-        axis.legend(handles, labels, loc="best", frameon=True, fontsize=8.8)
+        simplified_handles: list[Line2D] = []
+        simplified_labels: list[str] = []
+        for handle, label in zip(handles, labels, strict=False):
+            label_text = str(label).strip()
+
+            ci_match = re.search(r"(\d+)%\s*CI", label_text)
+            if ci_match:
+                label_text = f"{ci_match.group(1)}% CI"
+
+            pi_match = re.search(r"(\d+)%\s*PI", label_text)
+            if pi_match:
+                label_text = f"{pi_match.group(1)}% PI"
+
+            if label_text in simplified_labels:
+                continue
+
+            simplified_handles.append(handle)
+            simplified_labels.append(label_text)
+
+        axis.legend(
+            simplified_handles,
+            simplified_labels,
+            loc="lower right",
+            frameon=True,
+            fontsize=8.8,
+        )
         renderer.canvas.draw_idle()
 
     def _build_curve_summary_text(self) -> str:
@@ -660,23 +733,42 @@ class InverseEstimationTab(QWidget):
 
         conc_est_min = getattr(self._standard_curve, "conc_est_min", None)
         conc_est_max = getattr(self._standard_curve, "conc_est_max", None)
+        conc_std_min = getattr(self._standard_curve, "conc_std_min", None)
+        conc_std_max = getattr(self._standard_curve, "conc_std_max", None)
 
         y_est_min = getattr(self._standard_curve, "y_est_min", None)
         y_est_max = getattr(self._standard_curve, "y_est_max", None)
+        y_std_min = None
+        y_std_max = None
 
-        if y_est_min is None and conc_est_min is not None:
+        if conc_std_min is not None:
             try:
-                y_est_min = float(np.asarray(self._standard_curve.predict(float(conc_est_min)), dtype=float).reshape(-1)[0])
+                y_std_min = float(np.asarray(self._standard_curve.predict(float(conc_std_min)), dtype=float).reshape(-1)[0])
+            except Exception:
+                y_std_min = None
+        if conc_std_max is not None:
+            try:
+                y_std_max = float(np.asarray(self._standard_curve.predict(float(conc_std_max)), dtype=float).reshape(-1)[0])
+            except Exception:
+                y_std_max = None
+
+        if y_est_min is None and conc_std_min is not None:
+            try:
+                y_est_min = float(np.asarray(self._standard_curve.upper_pred_edge(float(conc_std_min)), dtype=float).reshape(-1)[0])
             except Exception:
                 y_est_min = None
-        if y_est_max is None and conc_est_max is not None:
+        if y_est_max is None and conc_std_max is not None:
             try:
-                y_est_max = float(np.asarray(self._standard_curve.predict(float(conc_est_max)), dtype=float).reshape(-1)[0])
+                y_est_max = float(np.asarray(self._standard_curve.lower_pred_edge(float(conc_std_max)), dtype=float).reshape(-1)[0])
             except Exception:
                 y_est_max = None
 
+        std_conc_min_text = "None" if conc_std_min is None else f"{float(conc_std_min):.6g}"
+        std_conc_max_text = "None" if conc_std_max is None else f"{float(conc_std_max):.6g}"
         conc_min_text = "None" if conc_est_min is None else f"{float(conc_est_min):.6g}"
         conc_max_text = "None" if conc_est_max is None else f"{float(conc_est_max):.6g}"
+        std_y_min_text = "None" if y_std_min is None else f"{float(y_std_min):.6g}"
+        std_y_max_text = "None" if y_std_max is None else f"{float(y_std_max):.6g}"
         y_min_text = "None" if y_est_min is None else f"{float(y_est_min):.6g}"
         y_max_text = "None" if y_est_max is None else f"{float(y_est_max):.6g}"
 
@@ -690,6 +782,8 @@ class InverseEstimationTab(QWidget):
             f"Degrees of freedom: {getattr(self._standard_curve, 'df', None)}",
             f"Fit domain: [{getattr(self._standard_curve, 'conc_std_min', None)}, {getattr(self._standard_curve, 'conc_std_max', None)}]",
             f"Estimation domain: [{conc_min_text}, {conc_max_text}]",
+            f"conc_std_min: {std_conc_min_text}    y_std_min: {std_y_min_text}",
+            f"conc_std_max: {std_conc_max_text}    y_std_max: {std_y_max_text}",
             f"conc_est_min: {conc_min_text}    y_est_min: {y_min_text}",
             f"conc_est_max: {conc_max_text}    y_est_max: {y_max_text}",
             "",

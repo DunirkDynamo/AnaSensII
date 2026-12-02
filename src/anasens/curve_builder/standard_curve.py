@@ -8,6 +8,7 @@ from functools import lru_cache
 
 import numpy as np
 from scipy.interpolate import interp1d
+from scipy.optimize import least_squares
 from scipy.stats import t
 from sympy import Symbol, lambdify
 from sympy.parsing.latex import parse_latex
@@ -427,13 +428,62 @@ class StandardCurveModel:
 
     def _derive_limits(self) -> None:
         """Compute estimation-domain limits as soon as the object is created."""
-        if not (self.conc_est_min is not None and self.conc_est_max is not None):
-            if self.fit_x.size:
-                self.conc_est_min = float(np.min(self.fit_x)) if self.conc_est_min is None else float(self.conc_est_min)
-                self.conc_est_max = float(np.max(self.fit_x)) if self.conc_est_max is None else float(self.conc_est_max)
+        std_min = float(self.conc_std_min)
+        std_max = float(self.conc_std_max)
+        alpha = 1.0 - float(self.pi_coverage) if self.pi_coverage is not None else 0.05
+
+        y_est_min_candidate: float | None = None
+        y_est_max_candidate: float | None = None
+
+        try:
+            # Ekidna convention:
+            # - lower measurable current threshold at lower standard concentration
+            #   is the upper PI edge at conc_std_min.
+            # - upper measurable current threshold at upper standard concentration
+            #   is the lower PI edge at conc_std_max.
+            y_est_min_candidate = float(np.asarray(self.upper_pred_edge(std_min, alpha=alpha), dtype=float).reshape(-1)[0])
+            y_est_max_candidate = float(np.asarray(self.lower_pred_edge(std_max, alpha=alpha), dtype=float).reshape(-1)[0])
+
+            if self.conc_est_min is None:
+                def conc_est_min_loss(x_value):
+                    return np.asarray(self.predict(x_value[0]), dtype=float).reshape(-1)[0] - y_est_min_candidate
+
+                self.conc_est_min = float(
+                    least_squares(
+                        conc_est_min_loss,
+                        x0=[(std_min + std_max) / 2.0],
+                        bounds=([std_min], [std_max]),
+                    ).x[0]
+                )
             else:
-                self.conc_est_min = float(self.conc_std_min) if self.conc_est_min is None else float(self.conc_est_min)
-                self.conc_est_max = float(self.conc_std_max) if self.conc_est_max is None else float(self.conc_est_max)
+                self.conc_est_min = float(self.conc_est_min)
+
+            if self.conc_est_max is None:
+                def conc_est_max_loss(x_value):
+                    return np.asarray(self.predict(x_value[0]), dtype=float).reshape(-1)[0] - y_est_max_candidate
+
+                self.conc_est_max = float(
+                    least_squares(
+                        conc_est_max_loss,
+                        x0=[(std_min + std_max) / 2.0],
+                        bounds=([std_min], [std_max]),
+                    ).x[0]
+                )
+            else:
+                self.conc_est_max = float(self.conc_est_max)
+        except Exception:
+            # Conservative fallback: keep estimation domain inside standard domain.
+            if self.conc_est_min is None:
+                self.conc_est_min = std_min
+            else:
+                self.conc_est_min = float(self.conc_est_min)
+            if self.conc_est_max is None:
+                self.conc_est_max = std_max
+            else:
+                self.conc_est_max = float(self.conc_est_max)
+
+        if self.conc_est_min > self.conc_est_max:
+            self.conc_est_min, self.conc_est_max = self.conc_est_max, self.conc_est_min
 
         # Detection limits are model- and workflow-specific. They are stored if
         # available in provenance, otherwise left unset so the caller can decide
@@ -441,12 +491,15 @@ class StandardCurveModel:
         self.lod = self.provenance.get("lod", self.lod)
         self.loq = self.provenance.get("loq", self.loq)
 
-        # Estimation y-limits are derived from the concentration estimation
-        # bounds by evaluating the fitted model at those two concentrations.
+        # Preserve Ekidna's PI-derived y-estimation thresholds when available;
+        # otherwise evaluate from fitted mean as a fallback.
         if self.y_est_min is None and self.conc_est_min is not None:
             try:
-                y_min = np.asarray(self.predict(float(self.conc_est_min)), dtype=float)
-                self.y_est_min = float(y_min.reshape(-1)[0])
+                if y_est_min_candidate is not None:
+                    self.y_est_min = float(y_est_min_candidate)
+                else:
+                    y_min = np.asarray(self.predict(float(self.conc_est_min)), dtype=float)
+                    self.y_est_min = float(y_min.reshape(-1)[0])
             except Exception:
                 self.y_est_min = None
         elif self.y_est_min is not None:
@@ -454,8 +507,11 @@ class StandardCurveModel:
 
         if self.y_est_max is None and self.conc_est_max is not None:
             try:
-                y_max = np.asarray(self.predict(float(self.conc_est_max)), dtype=float)
-                self.y_est_max = float(y_max.reshape(-1)[0])
+                if y_est_max_candidate is not None:
+                    self.y_est_max = float(y_est_max_candidate)
+                else:
+                    y_max = np.asarray(self.predict(float(self.conc_est_max)), dtype=float)
+                    self.y_est_max = float(y_max.reshape(-1)[0])
             except Exception:
                 self.y_est_max = None
         elif self.y_est_max is not None:

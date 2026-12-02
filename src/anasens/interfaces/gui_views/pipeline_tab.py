@@ -27,9 +27,11 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -58,11 +60,15 @@ class PipelineRunRequest:
         analysis_mode: ``"single"`` or ``"batch"``.
         cut_start_points: Points to remove from each scan start.
         cut_end_points: Points to remove from each scan end.
+        post_cut_start_points: Points to remove from each scan start after
+            preprocessing and before peak finding.
+        post_cut_end_points: Points to remove from each scan end after
+            preprocessing and before peak finding.
         smooth_window_length: SG filter window (must be odd).
         smooth_polyorder: SG polynomial order.
-        baseline_algo: ``"snip"`` or ``"moving_average"``.
+        baseline_algo: ``"snip"``, ``"rolling_ball"``, or ``"moving_average"``.
         baseline_snip_expected_fwhm: SNIP peak FWHM estimate.
-        baseline_snip_window_size: SNIP half-window size.
+        baseline_rolling_ball_half_window: Rolling-ball half-window (0 means auto).
         baseline_moving_average_window_size: MA rolling window.
         baseline_moving_average_forward: MA direction flag.
         baseline_moving_average_max_iter: MA convergence cap.
@@ -70,6 +76,8 @@ class PipelineRunRequest:
         drift_1d: Render 1-D drift line plot.
         overlay_scans: Render scan overlay with peak markers.
         preprocessing_overview: Render side-by-side preprocessing diagnostic plot.
+        peak_tagging_enabled: Enable characteristic peak tagging.
+        peak_tag_windows: List of configured peak-tag windows.
     """
 
     input_folder: str
@@ -77,11 +85,13 @@ class PipelineRunRequest:
     analysis_mode: str
     cut_start_points: int
     cut_end_points: int
+    post_cut_start_points: int
+    post_cut_end_points: int
     smooth_window_length: int
     smooth_polyorder: int
     baseline_algo: str
     baseline_snip_expected_fwhm: int
-    baseline_snip_window_size: int
+    baseline_rolling_ball_half_window: int
     baseline_moving_average_window_size: int
     baseline_moving_average_forward: bool
     baseline_moving_average_max_iter: int
@@ -89,6 +99,17 @@ class PipelineRunRequest:
     drift_1d: bool
     overlay_scans: bool
     preprocessing_overview: bool
+    peak_tagging_enabled: bool
+    peak_tag_windows: list[dict[str, float | str]]
+
+
+@dataclass(slots=True)
+class PeakTagRule:
+    """One user-defined characteristic-peak window."""
+
+    name: str
+    min_location: float
+    max_location: float
 
 
 @dataclass(slots=True)
@@ -102,11 +123,13 @@ class PreprocessSettings:
 
     cut_start_points: int = 0
     cut_end_points: int = 0
+    post_cut_start_points: int = 0
+    post_cut_end_points: int = 0
     smooth_window_length: int = 17
     smooth_polyorder: int = 3
     baseline_algo: str = "snip"
     baseline_snip_expected_fwhm: int = 35
-    baseline_snip_window_size: int = 10
+    baseline_rolling_ball_half_window: int = 0
     baseline_moving_average_window_size: int = 10
     baseline_moving_average_forward: bool = True
     baseline_moving_average_max_iter: int = 1000
@@ -148,6 +171,16 @@ class PreprocessSettingsDialog(QDialog):
         self.cut_end_spin.setValue(settings.cut_end_points)
         form.addRow("Cut data: points from end", self.cut_end_spin)
 
+        self.post_cut_start_spin = QSpinBox(self)
+        self.post_cut_start_spin.setRange(0, 500000)
+        self.post_cut_start_spin.setValue(settings.post_cut_start_points)
+        form.addRow("Cut post-preprocess: points from beginning", self.post_cut_start_spin)
+
+        self.post_cut_end_spin = QSpinBox(self)
+        self.post_cut_end_spin.setRange(0, 500000)
+        self.post_cut_end_spin.setValue(settings.post_cut_end_points)
+        form.addRow("Cut post-preprocess: points from end", self.post_cut_end_spin)
+
         self.smooth_window_spin = QSpinBox(self)
         self.smooth_window_spin.setRange(3, 20001)
         self.smooth_window_spin.setSingleStep(2)
@@ -161,6 +194,7 @@ class PreprocessSettingsDialog(QDialog):
 
         self.baseline_algo_combo = QComboBox(self)
         self.baseline_algo_combo.addItem("pybaselines - snip", "snip")
+        self.baseline_algo_combo.addItem("pybaselines - rolling_ball", "rolling_ball")
         self.baseline_algo_combo.addItem("Ekidna moving average", "moving_average")
         current_index = self.baseline_algo_combo.findData(settings.baseline_algo)
         if current_index >= 0:
@@ -168,15 +202,16 @@ class PreprocessSettingsDialog(QDialog):
         form.addRow("Baseline subtraction: method", self.baseline_algo_combo)
         self.baseline_algo_combo.currentIndexChanged.connect(self._sync_baseline_control_state)
 
-        self.baseline_snip_window_spin = QSpinBox(self)
-        self.baseline_snip_window_spin.setRange(1, 20001)
-        self.baseline_snip_window_spin.setValue(settings.baseline_snip_window_size)
-        form.addRow("SNIP: baseline window size", self.baseline_snip_window_spin)
-
         self.baseline_snip_fwhm_spin = QSpinBox(self)
         self.baseline_snip_fwhm_spin.setRange(1, 100000)
         self.baseline_snip_fwhm_spin.setValue(settings.baseline_snip_expected_fwhm)
         form.addRow("SNIP: expected FWHM", self.baseline_snip_fwhm_spin)
+
+        self.baseline_rolling_ball_half_window_spin = QSpinBox(self)
+        self.baseline_rolling_ball_half_window_spin.setRange(0, 100000)
+        self.baseline_rolling_ball_half_window_spin.setValue(settings.baseline_rolling_ball_half_window)
+        self.baseline_rolling_ball_half_window_spin.setToolTip("0 = auto window selection")
+        form.addRow("Rolling ball: half window (0 = auto)", self.baseline_rolling_ball_half_window_spin)
 
         self.baseline_ma_window_spin = QSpinBox(self)
         self.baseline_ma_window_spin.setRange(1, 20001)
@@ -222,11 +257,13 @@ class PreprocessSettingsDialog(QDialog):
         return PreprocessSettings(
             cut_start_points=self.cut_start_spin.value(),
             cut_end_points=self.cut_end_spin.value(),
+            post_cut_start_points=self.post_cut_start_spin.value(),
+            post_cut_end_points=self.post_cut_end_spin.value(),
             smooth_window_length=window_length,
             smooth_polyorder=max(1, polyorder),
             baseline_algo=str(self.baseline_algo_combo.currentData()),
             baseline_snip_expected_fwhm=self.baseline_snip_fwhm_spin.value(),
-            baseline_snip_window_size=self.baseline_snip_window_spin.value(),
+            baseline_rolling_ball_half_window=self.baseline_rolling_ball_half_window_spin.value(),
             baseline_moving_average_window_size=self.baseline_ma_window_spin.value(),
             baseline_moving_average_forward=self.baseline_ma_forward_combo.currentText() == "True",
             baseline_moving_average_max_iter=self.baseline_ma_max_iter_spin.value(),
@@ -237,11 +274,232 @@ class PreprocessSettingsDialog(QDialog):
 
     def _update_baseline_control_state(self, algo: str) -> None:
         is_snip = algo == "snip"
-        self.baseline_snip_window_spin.setEnabled(is_snip)
+        is_rolling_ball = algo == "rolling_ball"
+        is_moving_average = algo == "moving_average"
         self.baseline_snip_fwhm_spin.setEnabled(is_snip)
-        self.baseline_ma_window_spin.setEnabled(not is_snip)
-        self.baseline_ma_forward_combo.setEnabled(not is_snip)
-        self.baseline_ma_max_iter_spin.setEnabled(not is_snip)
+        self.baseline_rolling_ball_half_window_spin.setEnabled(is_rolling_ball)
+        self.baseline_ma_window_spin.setEnabled(is_moving_average)
+        self.baseline_ma_forward_combo.setEnabled(is_moving_average)
+        self.baseline_ma_max_iter_spin.setEnabled(is_moving_average)
+
+
+class PeakTaggingDialog(QDialog):
+    """Modal dialog for defining named peak-tagging windows."""
+
+    def __init__(self, rules: list[PeakTagRule], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Set Peak Tags")
+        self.resize(760, 520)
+        self._rows: list[dict[str, Any]] = []
+
+        layout = QVBoxLayout(self)
+
+        description = QLabel(
+            "Define named windows in peak-potential space. If a detected peak falls in multiple "
+            "windows, it is assigned to the window whose center is closest to the peak location."
+        )
+        description.setWordWrap(True)
+        layout.addWidget(description)
+
+        controls = QHBoxLayout()
+        self.add_button = QPushButton("Add Peak")
+        self.add_button.clicked.connect(self._add_empty_row)
+        controls.addWidget(self.add_button)
+
+        self.load_button = QPushButton("Load From JSON...")
+        self.load_button.clicked.connect(self._load_from_json)
+        controls.addWidget(self.load_button)
+
+        self.select_all_button = QPushButton("Select All")
+        self.select_all_button.clicked.connect(self._select_all)
+        controls.addWidget(self.select_all_button)
+
+        self.unselect_all_button = QPushButton("Unselect All")
+        self.unselect_all_button.clicked.connect(self._unselect_all)
+        controls.addWidget(self.unselect_all_button)
+
+        self.delete_selected_button = QPushButton("Delete Selected")
+        self.delete_selected_button.clicked.connect(self._delete_selected)
+        controls.addWidget(self.delete_selected_button)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+
+        header_layout = QGridLayout()
+        header_layout.addWidget(QLabel("Select"), 0, 0)
+        header_layout.addWidget(QLabel("Peak Name"), 0, 1)
+        header_layout.addWidget(QLabel("Min Peak Location"), 0, 2)
+        header_layout.addWidget(QLabel("Max Peak Location"), 0, 3)
+        layout.addLayout(header_layout)
+
+        self.rows_layout = QVBoxLayout()
+        layout.addLayout(self.rows_layout)
+
+        for rule in rules:
+            self._add_row(rule)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def rules(self) -> list[PeakTagRule]:
+        """Return validated peak-tag rules from the dialog rows."""
+        extracted: list[PeakTagRule] = []
+        for row in self._rows:
+            name = row["name"].text().strip()
+            if not name:
+                continue
+
+            min_location = float(row["min_location"].value())
+            max_location = float(row["max_location"].value())
+            if max_location < min_location:
+                raise ValueError(f"Peak window '{name}' has max < min.")
+
+            extracted.append(
+                PeakTagRule(
+                    name=name,
+                    min_location=min_location,
+                    max_location=max_location,
+                )
+            )
+
+        return extracted
+
+    def accept(self) -> None:
+        """Validate rows before closing with accepted state."""
+        try:
+            self.rules()
+        except Exception as exc:
+            QMessageBox.critical(self, "Invalid Peak Tag Settings", str(exc))
+            return
+        super().accept()
+
+    def _add_empty_row(self) -> None:
+        self._add_row(PeakTagRule(name="", min_location=0.0, max_location=0.0))
+
+    def _add_row(self, rule: PeakTagRule) -> None:
+        row_layout = QHBoxLayout()
+        selected = QCheckBox(self)
+        row_layout.addWidget(selected)
+
+        name_edit = QLineEdit(self)
+        name_edit.setPlaceholderText("Peak name")
+        name_edit.setText(rule.name)
+        row_layout.addWidget(name_edit, 2)
+
+        min_spin = QDoubleSpinBox(self)
+        min_spin.setDecimals(6)
+        min_spin.setRange(-1000000.0, 1000000.0)
+        min_spin.setValue(rule.min_location)
+        row_layout.addWidget(min_spin, 1)
+
+        max_spin = QDoubleSpinBox(self)
+        max_spin.setDecimals(6)
+        max_spin.setRange(-1000000.0, 1000000.0)
+        max_spin.setValue(rule.max_location)
+        row_layout.addWidget(max_spin, 1)
+
+        self.rows_layout.addLayout(row_layout)
+        self._rows.append(
+            {
+                "layout": row_layout,
+                "selected": selected,
+                "name": name_edit,
+                "min_location": min_spin,
+                "max_location": max_spin,
+            }
+        )
+
+    def _select_all(self) -> None:
+        for row in self._rows:
+            row["selected"].setChecked(True)
+
+    def _unselect_all(self) -> None:
+        for row in self._rows:
+            row["selected"].setChecked(False)
+
+    def _delete_selected(self) -> None:
+        kept_rows: list[dict[str, Any]] = []
+        for row in self._rows:
+            if row["selected"].isChecked():
+                while row["layout"].count():
+                    item = row["layout"].takeAt(0)
+                    widget = item.widget()
+                    if widget is not None:
+                        widget.deleteLater()
+                self.rows_layout.removeItem(row["layout"])
+            else:
+                kept_rows.append(row)
+
+        self._rows = kept_rows
+
+    def _load_from_json(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Peak Tag Settings JSON",
+            "",
+            "JSON files (*.json);;All files (*.*)",
+        )
+        if not file_path:
+            return
+
+        try:
+            with open(file_path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            rules = self._rules_from_json_payload(payload)
+        except Exception as exc:
+            QMessageBox.critical(self, "Invalid Peak Tag JSON", str(exc))
+            return
+
+        self._replace_rows(rules)
+
+    def _replace_rows(self, rules: list[PeakTagRule]) -> None:
+        for row in self._rows:
+            while row["layout"].count():
+                item = row["layout"].takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.deleteLater()
+            self.rows_layout.removeItem(row["layout"])
+        self._rows = []
+
+        for rule in rules:
+            self._add_row(rule)
+
+    @staticmethod
+    def _rules_from_json_payload(payload: Any) -> list[PeakTagRule]:
+        if not isinstance(payload, dict):
+            raise ValueError("JSON root must be an object.")
+
+        source = payload.get("peak_tagging") if isinstance(payload.get("peak_tagging"), dict) else payload
+        windows = source.get("windows")
+        if not isinstance(windows, list):
+            windows = source.get("peak_groups")
+        if not isinstance(windows, list):
+            windows = source.get("peak_tags")
+        if not isinstance(windows, list):
+            raise ValueError("Peak-tag JSON must contain a windows/peak_groups/peak_tags list.")
+
+        rules: list[PeakTagRule] = []
+        for window in windows:
+            if not isinstance(window, dict):
+                continue
+
+            name = str(window.get("name", "")).strip()
+            min_location_raw = window.get("min_location", window.get("min_peak_location"))
+            max_location_raw = window.get("max_location", window.get("max_peak_location"))
+            if not name or min_location_raw is None or max_location_raw is None:
+                continue
+
+            rules.append(
+                PeakTagRule(
+                    name=name,
+                    min_location=float(min_location_raw),
+                    max_location=float(max_location_raw),
+                )
+            )
+
+        return rules
 
 
 class PipelineTab(QWidget):
@@ -264,6 +522,8 @@ class PipelineTab(QWidget):
         super().__init__(parent)
         self._process: QProcess | None = None
         self._preprocess_settings = PreprocessSettings()
+        self._peak_tagging_enabled = False
+        self._peak_tag_rules: list[PeakTagRule] = []
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -332,6 +592,28 @@ class PipelineTab(QWidget):
         input_layout.addWidget(self.preprocess_summary)
         self._refresh_preprocess_summary()
 
+        peak_tag_title = QLabel("Peak tagging")
+        peak_tag_title.setObjectName("sectionTitle")
+        input_layout.addWidget(peak_tag_title)
+
+        self.peak_tagging_check = QCheckBox("Enable peak tagging")
+        self.peak_tagging_check.setChecked(self._peak_tagging_enabled)
+        self.peak_tagging_check.toggled.connect(self._on_peak_tagging_toggled)
+        input_layout.addWidget(self.peak_tagging_check)
+
+        peak_tag_row = QHBoxLayout()
+        self.peak_tag_button = QPushButton("Set Peak Tags")
+        self.peak_tag_button.clicked.connect(self._open_peak_tagging_settings)
+        peak_tag_row.addWidget(self.peak_tag_button)
+        peak_tag_row.addStretch(1)
+        input_layout.addLayout(peak_tag_row)
+
+        self.peak_tag_summary = QLabel("")
+        self.peak_tag_summary.setObjectName("subtleBody")
+        self.peak_tag_summary.setWordWrap(True)
+        input_layout.addWidget(self.peak_tag_summary)
+        self._refresh_peak_tag_summary()
+
         viz_card = self._make_card()
         viz_layout = QVBoxLayout(viz_card)
         viz_layout.setContentsMargins(16, 16, 16, 16)
@@ -392,11 +674,13 @@ class PipelineTab(QWidget):
             analysis_mode="single" if self.single_mode.isChecked() else "batch",
             cut_start_points=self._preprocess_settings.cut_start_points,
             cut_end_points=self._preprocess_settings.cut_end_points,
+            post_cut_start_points=self._preprocess_settings.post_cut_start_points,
+            post_cut_end_points=self._preprocess_settings.post_cut_end_points,
             smooth_window_length=self._preprocess_settings.smooth_window_length,
             smooth_polyorder=self._preprocess_settings.smooth_polyorder,
             baseline_algo=self._preprocess_settings.baseline_algo,
             baseline_snip_expected_fwhm=self._preprocess_settings.baseline_snip_expected_fwhm,
-            baseline_snip_window_size=self._preprocess_settings.baseline_snip_window_size,
+            baseline_rolling_ball_half_window=self._preprocess_settings.baseline_rolling_ball_half_window,
             baseline_moving_average_window_size=self._preprocess_settings.baseline_moving_average_window_size,
             baseline_moving_average_forward=self._preprocess_settings.baseline_moving_average_forward,
             baseline_moving_average_max_iter=self._preprocess_settings.baseline_moving_average_max_iter,
@@ -404,6 +688,8 @@ class PipelineTab(QWidget):
             drift_1d=self.drift_1d_check.isChecked(),
             overlay_scans=self.overlay_check.isChecked(),
             preprocessing_overview=self.preprocessing_overview_check.isChecked(),
+            peak_tagging_enabled=self._peak_tagging_enabled,
+            peak_tag_windows=self._peak_rules_to_payload(self._peak_tag_rules),
         )
 
     def _choose_folder(self) -> None:
@@ -451,7 +737,11 @@ class PipelineTab(QWidget):
         self.input_source_combo.setCurrentIndex(0)
         self.single_mode.setChecked(True)
         self._preprocess_settings = PreprocessSettings()
+        self._peak_tagging_enabled = False
+        self._peak_tag_rules = []
         self._refresh_preprocess_summary()
+        self.peak_tagging_check.setChecked(False)
+        self._refresh_peak_tag_summary()
         self._refresh_input_path_hint()
         self.drift_2d_check.setChecked(True)
         self.drift_1d_check.setChecked(True)
@@ -496,11 +786,20 @@ class PipelineTab(QWidget):
             with open(file_path, "r", encoding="utf-8") as handle:
                 payload = json.load(handle)
             self._preprocess_settings = self._settings_from_json_payload(payload, self._preprocess_settings)
+            peak_enabled, peak_rules = self._peak_settings_from_json_payload(
+                payload,
+                self._peak_tagging_enabled,
+                self._peak_tag_rules,
+            )
+            self._peak_tagging_enabled = peak_enabled
+            self._peak_tag_rules = peak_rules
         except Exception as exc:
             QMessageBox.critical(self, "Invalid Preprocessing JSON", str(exc))
             return
 
         self._refresh_preprocess_summary()
+        self.peak_tagging_check.setChecked(self._peak_tagging_enabled)
+        self._refresh_peak_tag_summary()
         self.status_label.setText(f"Loaded preprocessing settings from: {file_path}")
 
     def _settings_from_json_payload(
@@ -530,6 +829,18 @@ class PipelineTab(QWidget):
             "cutoff_points",
         )
         cut_end_value = pick("cut_end_points", "cut_end", "cut_trailing_points")
+        post_cut_start_value = pick(
+            "post_cut_start_points",
+            "extract_cut_start_points",
+            "peak_cut_start_points",
+            "postprocess_cut_start_points",
+        )
+        post_cut_end_value = pick(
+            "post_cut_end_points",
+            "extract_cut_end_points",
+            "peak_cut_end_points",
+            "postprocess_cut_end_points",
+        )
         smooth_window_value = pick(
             "smooth_window_length",
             "savgol_window_length",
@@ -543,7 +854,19 @@ class PipelineTab(QWidget):
             "polyorder",
         )
         baseline_source = source.get("baseline") if isinstance(source.get("baseline"), dict) else None
-        baseline_algo = current.baseline_algo
+        baseline_algo_value = pick(
+            "baseline_algo",
+            "baseline_algorithm",
+            "baseline_method",
+            "algorithm",
+        )
+        if baseline_algo_value is None and isinstance(baseline_source, dict):
+            baseline_algo_value = baseline_source.get("algo", baseline_source.get("algorithm"))
+        if isinstance(baseline_algo_value, str) and baseline_algo_value.strip().lower() == "mor":
+            baseline_algo_value = "rolling_ball"
+        baseline_algo = current.baseline_algo if baseline_algo_value is None else str(baseline_algo_value).strip().lower()
+        if baseline_algo not in {"snip", "rolling_ball", "moving_average"}:
+            baseline_algo = current.baseline_algo
 
         snip_source = baseline_source.get("snip") if isinstance(baseline_source, dict) and isinstance(baseline_source.get("snip"), dict) else None
         moving_average_source = (
@@ -553,20 +876,32 @@ class PipelineTab(QWidget):
         )
 
         baseline_snip_fwhm_value = None
-        baseline_snip_window_value = None
+        baseline_rolling_ball_half_window_value = None
         baseline_ma_window_value = None
         baseline_ma_forward_value = None
         baseline_ma_max_iter_value = None
 
         if snip_source is not None:
             baseline_snip_fwhm_value = snip_source.get("baseline_expected_fwhm", snip_source.get("expected_fwhm"))
-            baseline_snip_window_value = snip_source.get("baseline_window_size", snip_source.get("window_size"))
         else:
             baseline_snip_fwhm_value = pick("baseline_snip_expected_fwhm", "baseline_expected_fwhm", "expected_fwhm", "baseline_fwhm")
-            baseline_snip_window_value = pick("baseline_snip_window_size", "baseline_window_size", "baseline_window", "snip_window_size")
+
+        rolling_ball_source = baseline_source.get("rolling_ball") if isinstance(baseline_source, dict) and isinstance(baseline_source.get("rolling_ball"), dict) else None
+        mor_source = baseline_source.get("mor") if isinstance(baseline_source, dict) and isinstance(baseline_source.get("mor"), dict) else None
+        if rolling_ball_source is not None:
+            baseline_rolling_ball_half_window_value = rolling_ball_source.get("half_window")
+        elif mor_source is not None:
+            baseline_rolling_ball_half_window_value = mor_source.get("half_window")
+        else:
+            baseline_rolling_ball_half_window_value = pick(
+                "baseline_rolling_ball_half_window",
+                "rolling_ball_half_window",
+                "baseline_mor_half_window",
+                "mor_half_window",
+            )
 
         if moving_average_source is not None:
-            baseline_ma_window_value = moving_average_source.get("window_size", moving_average_source.get("baseline_window_size"))
+            baseline_ma_window_value = moving_average_source.get("window_size", 10)
             baseline_ma_forward_value = moving_average_source.get("forward")
             baseline_ma_max_iter_value = moving_average_source.get("max_iter")
         else:
@@ -580,6 +915,16 @@ class PipelineTab(QWidget):
 
         cut_start = current.cut_start_points if cut_start_value is None else max(0, int(cut_start_value))
         cut_end = current.cut_end_points if cut_end_value is None else max(0, int(cut_end_value))
+        post_cut_start = (
+            current.post_cut_start_points
+            if post_cut_start_value is None
+            else max(0, int(post_cut_start_value))
+        )
+        post_cut_end = (
+            current.post_cut_end_points
+            if post_cut_end_value is None
+            else max(0, int(post_cut_end_value))
+        )
         smooth_window = (
             current.smooth_window_length if smooth_window_value is None else max(3, int(smooth_window_value))
         )
@@ -597,15 +942,15 @@ class PipelineTab(QWidget):
             if baseline_snip_fwhm_value is None
             else max(1, int(baseline_snip_fwhm_value))
         )
-        baseline_snip_window = (
-            current.baseline_snip_window_size
-            if baseline_snip_window_value is None
-            else max(1, int(baseline_snip_window_value))
-        )
         baseline_ma_window = (
             current.baseline_moving_average_window_size
             if baseline_ma_window_value is None
             else max(1, int(baseline_ma_window_value))
+        )
+        baseline_rolling_ball_half_window = (
+            current.baseline_rolling_ball_half_window
+            if baseline_rolling_ball_half_window_value is None
+            else max(0, int(baseline_rolling_ball_half_window_value))
         )
         baseline_ma_forward = (
             current.baseline_moving_average_forward
@@ -621,11 +966,13 @@ class PipelineTab(QWidget):
         return PreprocessSettings(
             cut_start_points=cut_start,
             cut_end_points=cut_end,
+            post_cut_start_points=post_cut_start,
+            post_cut_end_points=post_cut_end,
             smooth_window_length=smooth_window,
             smooth_polyorder=smooth_polyorder,
             baseline_algo=baseline_algo,
             baseline_snip_expected_fwhm=baseline_snip_fwhm,
-            baseline_snip_window_size=baseline_snip_window,
+            baseline_rolling_ball_half_window=baseline_rolling_ball_half_window,
             baseline_moving_average_window_size=baseline_ma_window,
             baseline_moving_average_forward=baseline_ma_forward,
             baseline_moving_average_max_iter=baseline_ma_max_iter,
@@ -652,21 +999,99 @@ class PipelineTab(QWidget):
                 settings.baseline_moving_average_forward,
                 settings.baseline_moving_average_max_iter,
             )
+        elif settings.baseline_algo == "rolling_ball":
+            baseline_summary = "Baseline(rolling_ball half_window): {}".format(settings.baseline_rolling_ball_half_window)
         else:
-            baseline_summary = "Baseline(snip window/FWHM): {}/{}".format(
-                settings.baseline_snip_window_size,
-                settings.baseline_snip_expected_fwhm,
-            )
+            baseline_summary = "Baseline(snip FWHM): {}".format(settings.baseline_snip_expected_fwhm)
 
         self.preprocess_summary.setText(
-            "Cut(start/end): {}/{} points | Savgol(window/polyorder): {}/{} | {}".format(
+            "Cut(start/end): {}/{} points | Post-cut(start/end): {}/{} points | Savgol(window/polyorder): {}/{} | {}".format(
                 settings.cut_start_points,
                 settings.cut_end_points,
+                settings.post_cut_start_points,
+                settings.post_cut_end_points,
                 settings.smooth_window_length,
                 settings.smooth_polyorder,
                 baseline_summary,
             )
         )
+
+    def _on_peak_tagging_toggled(self, checked: bool) -> None:
+        self._peak_tagging_enabled = bool(checked)
+        self._refresh_peak_tag_summary()
+
+    def _open_peak_tagging_settings(self) -> None:
+        dialog = PeakTaggingDialog(self._peak_tag_rules, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._peak_tag_rules = dialog.rules()
+            self._refresh_peak_tag_summary()
+
+    def _refresh_peak_tag_summary(self) -> None:
+        self.peak_tag_button.setVisible(self._peak_tagging_enabled)
+        if not self._peak_tagging_enabled:
+            self.peak_tag_summary.setText("Peak tagging is disabled.")
+            return
+
+        if not self._peak_tag_rules:
+            self.peak_tag_summary.setText("Peak tagging is enabled, but no peak groups are configured yet.")
+            return
+
+        names = ", ".join(rule.name for rule in self._peak_tag_rules)
+        self.peak_tag_summary.setText(
+            f"Peak tagging enabled with {len(self._peak_tag_rules)} group(s): {names}"
+        )
+
+    def _peak_settings_from_json_payload(
+        self,
+        payload: Any,
+        current_enabled: bool,
+        current_rules: list[PeakTagRule],
+    ) -> tuple[bool, list[PeakTagRule]]:
+        if not isinstance(payload, dict):
+            raise ValueError("JSON root must be an object.")
+
+        source = payload.get("peak_tagging") if isinstance(payload.get("peak_tagging"), dict) else payload
+        enabled_value = source.get("enabled")
+
+        windows_raw = source.get("windows")
+        if not isinstance(windows_raw, list):
+            windows_raw = source.get("peak_groups")
+        if not isinstance(windows_raw, list):
+            windows_raw = source.get("peak_tags")
+
+        enabled = current_enabled if enabled_value is None else self._coerce_json_bool(enabled_value)
+        if not isinstance(windows_raw, list):
+            return enabled, current_rules
+
+        rules: list[PeakTagRule] = []
+        for window in windows_raw:
+            if not isinstance(window, dict):
+                continue
+            name = str(window.get("name", "")).strip()
+            min_location_raw = window.get("min_location", window.get("min_peak_location"))
+            max_location_raw = window.get("max_location", window.get("max_peak_location"))
+            if not name or min_location_raw is None or max_location_raw is None:
+                continue
+            rules.append(
+                PeakTagRule(
+                    name=name,
+                    min_location=float(min_location_raw),
+                    max_location=float(max_location_raw),
+                )
+            )
+
+        return enabled, rules
+
+    @staticmethod
+    def _peak_rules_to_payload(rules: list[PeakTagRule]) -> list[dict[str, float | str]]:
+        return [
+            {
+                "name": rule.name,
+                "min_location": float(rule.min_location),
+                "max_location": float(rule.max_location),
+            }
+            for rule in rules
+        ]
 
     def _make_card(self) -> QFrame:
         card = QFrame(self)
@@ -689,5 +1114,7 @@ class PipelineTab(QWidget):
         self.folder_button.setEnabled(not running)
         self.preprocess_button.setEnabled(not running)
         self.preprocess_load_button.setEnabled(not running)
+        self.peak_tagging_check.setEnabled(not running)
+        self.peak_tag_button.setEnabled(not running)
         self.clear_button.setEnabled(not running)
         self.set_status_message("Running..." if running else "Ready.")

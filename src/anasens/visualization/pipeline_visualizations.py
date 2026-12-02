@@ -13,7 +13,7 @@ from pathlib import Path
 from matplotlib import pyplot as plt
 from matplotlib.lines import Line2D
 import numpy as np
-from matplotlib.colors import LinearSegmentedColormap, ListedColormap, Normalize
+from matplotlib.colors import ListedColormap, Normalize
 from matplotlib.cm import ScalarMappable
 from scipy.stats import gaussian_kde, pearsonr
 import seaborn as sns
@@ -59,18 +59,18 @@ def _add_correlation(x, y, **kwargs) -> None:
     )
 
 
-def _order_column(extracted_table) -> str | None:
-    """Select the preferred x-axis ordering column for drift plots.
+def _time_column(extracted_table) -> str | None:
+    """Select the preferred time/progression column for drift plots.
 
     :param extracted_table: Extracted parameter table.
     :type extracted_table: pd.DataFrame
-    :return: Best available ordering column name.
+    :return: Best available time/progression column name.
     :rtype: str | None
     """
-    if "Scan Order" in extracted_table.columns:
-        return "Scan Order"
-    if "Timestamp" in extracted_table.columns:
-        return "Timestamp"
+    if "sweep" in extracted_table.columns:
+        return "sweep"
+    if "CurveIndex" in extracted_table.columns:
+        return "CurveIndex"
     return None
 
 
@@ -114,7 +114,7 @@ def render_pairplot(extracted_table, output_dir: Path, measurement_index: int = 
     """
     # Choose a compact, high-signal subset first so plots remain readable.
     numeric_columns = extracted_table.select_dtypes(include=["number"]).columns.tolist()
-    selected = [name for name in ["peak_potentials", "peak_heights", "Scan Order", "Timestamp"] if name in numeric_columns]
+    selected = [name for name in ["peak_potentials", "peak_heights", "CurveIndex", "sweep"] if name in numeric_columns]
     if not selected:
         selected = numeric_columns[: min(4, len(numeric_columns))]
 
@@ -269,8 +269,13 @@ def render_peak_coordinate_density(extracted_table, output_dir: Path, measuremen
     plt.close(fig)
 
 
-def render_2d_peak_drift(extracted_table, output_dir: Path, measurement_index: int = 0) -> None:
-    """Render 2D drift plot of peak potential vs peak height colored by time.
+def render_2d_peak_drift(
+    extracted_table,
+    output_dir: Path,
+    measurement_index: int = 0,
+    output_filename: str | None = None,
+) -> None:
+    """Render 2D drift plot with time as color and curve index as marker.
 
     :param extracted_table: Extracted parameter table.
     :type extracted_table: pd.DataFrame
@@ -278,57 +283,83 @@ def render_2d_peak_drift(extracted_table, output_dir: Path, measurement_index: i
     :type output_dir: Path
     :param measurement_index: Filename tag identifying measurement index.
     :type measurement_index: int
+    :param output_filename: Optional explicit filename for the saved plot.
+        When ``None``, a measurement-tagged filename is used.
+    :type output_filename: str | None
     :return: None
     :rtype: None
     """
-    # Require the core axes and time dimension; otherwise skip rendering.
-    required = {"peak_potentials", "peak_heights", "Timestamp"}
-    if not required.issubset(extracted_table.columns):
+    # Require core peak coordinates, a time/progression column, and curve id.
+    required = {"peak_potentials", "peak_heights", "CurveIndex"}
+    time_column = _time_column(extracted_table)
+    if not required.issubset(extracted_table.columns) or time_column is None:
         return
 
     x_values = extracted_table["peak_potentials"].to_numpy()
     y_values = extracted_table["peak_heights"].to_numpy()
-    timestamps = extracted_table["Timestamp"].to_numpy()
-    labels = extracted_table["Label"].to_numpy() if "Label" in extracted_table.columns else np.array(["Group 0"] * len(extracted_table))
-
-    unique_labels = np.unique(labels)
-    color_maps = ["Blues", "Reds", "Greens", "Purples", "Oranges", "Greys"]
+    time_values = extracted_table[time_column].to_numpy(dtype=float)
+    curve_indices = extracted_table["CurveIndex"].to_numpy(dtype=int)
+    unique_curve_indices = np.unique(curve_indices)
+    marker_styles = ["o", "s", "^", "D", "P", "X", "v", "<", ">"]
 
     fig, axis = plt.subplots(figsize=(16.18, 10))
+    norm = Normalize(vmin=float(np.min(time_values)), vmax=float(np.max(time_values)))
+    cmap = plt.get_cmap("viridis")
 
-    # Render each label on the same axis using a dedicated colormap ramp.
-    for index, group in enumerate(unique_labels):
-        mask = labels == group
+    # Plot each curve-index group with a distinct marker while color encodes time.
+    for index, curve_index in enumerate(unique_curve_indices):
+        mask = curve_indices == curve_index
         x_sub = x_values[mask]
         y_sub = y_values[mask]
-        z_sub = timestamps[mask]
+        t_sub = time_values[mask]
 
-        cmap_name = color_maps[index % len(color_maps)]
-        cmap = plt.get_cmap(cmap_name)
-        truncated_cmap = LinearSegmentedColormap.from_list(
-            f"truncated_{cmap_name}", cmap(np.linspace(0.1, 0.9, 256))
-        )
-
-        scatter = axis.scatter(
+        axis.scatter(
             x_sub,
             y_sub,
-            c=z_sub,
-            cmap=truncated_cmap,
+            c=t_sub,
+            cmap=cmap,
+            norm=norm,
+            marker=marker_styles[index % len(marker_styles)],
             edgecolor="black",
             s=150,
             alpha=1.0,
-            label=str(group),
+            label=f"curve_index={int(curve_index)}",
         )
-        fig.colorbar(scatter, ax=axis).set_label(f"{group}-Timestamp\n(s)" if len(unique_labels) > 1 else "Timestamp\n(s)")
+
+    # Colorbar encodes progression in time/sweep.
+    scalar = ScalarMappable(norm=norm, cmap=cmap)
+    scalar.set_array([])
+    time_label = "sweep" if time_column == "sweep" else "curve_index"
+    fig.colorbar(scalar, ax=axis).set_label(time_label)
+
+    # Legend encodes curve-index marker mapping.
+    legend_handles = [
+        Line2D(
+            [0],
+            [0],
+            marker=marker_styles[i % len(marker_styles)],
+            color="black",
+            linestyle="None",
+            markersize=8,
+            label=f"curve_index={int(curve_idx)}",
+        )
+        for i, curve_idx in enumerate(unique_curve_indices)
+    ]
+    axis.legend(handles=legend_handles, title="Curve group")
 
     _make_pretty(axis, x_title="Potential\n(V)", y_title="Current\n(nA)", title="Time-Drift of Peak-Coordinates")
-    tagged_filename = f"{measurement_index}_peak_coords_time_drift.png"
+    tagged_filename = output_filename or f"{measurement_index}_peak_coords_time_drift.png"
     save_plot(fig, output_dir, tagged_filename)
     plt.close(fig)
 
 
-def render_1d_peak_drift(extracted_table, output_dir: Path, measurement_index: int = 0) -> None:
-    """Render dual-axis 1D drift (current and potential) over time.
+def render_1d_peak_drift(
+    extracted_table,
+    output_dir: Path,
+    measurement_index: int = 0,
+    output_filename: str | None = None,
+) -> None:
+    """Render dual-axis 1D drift over time grouped by curve index.
 
     :param extracted_table: Extracted parameter table.
     :type extracted_table: pd.DataFrame
@@ -336,75 +367,95 @@ def render_1d_peak_drift(extracted_table, output_dir: Path, measurement_index: i
     :type output_dir: Path
     :param measurement_index: Filename tag identifying measurement index.
     :type measurement_index: int
+    :param output_filename: Optional explicit filename for the saved plot.
+        When ``None``, a measurement-tagged filename is used.
+    :type output_filename: str | None
     :return: None
     :rtype: None
     """
-    # Skip quickly when required numeric columns are unavailable.
-    required = {"peak_potentials", "peak_heights", "Timestamp"}
-    if not required.issubset(extracted_table.columns):
+    # Require core peak coordinates, a time/progression column, and curve id.
+    required = {"peak_potentials", "peak_heights", "CurveIndex"}
+    time_column = _time_column(extracted_table)
+    if not required.issubset(extracted_table.columns) or time_column is None:
         return
 
-    time_values = extracted_table["Timestamp"].to_numpy()
+    time_values = extracted_table[time_column].to_numpy(dtype=float)
     potential_values = extracted_table["peak_potentials"].to_numpy()
     current_values = extracted_table["peak_heights"].to_numpy()
-    labels = extracted_table["Label"].to_numpy() if "Label" in extracted_table.columns else np.array(["Group 0"] * len(extracted_table))
-
-    unique_labels = np.unique(labels)
-    if len(unique_labels) == 0:
+    curve_indices = extracted_table["CurveIndex"].to_numpy(dtype=int)
+    unique_curve_indices = np.unique(curve_indices)
+    if len(unique_curve_indices) == 0:
         return
 
-    y_colors = ["navy", "darkgreen", "purple", "lime"]
-    x_colors = ["crimson", "orange", "pink", "dodgerblue"]
-    y_markers = ["^", "s", "o"]
-    x_markers = ["D", "P", "X"]
+    marker_styles = ["o", "s", "^", "D", "P", "X", "v", "<", ">"]
+    current_color = "crimson"
+    potential_color = "royalblue"
 
-    fig, all_axes = plt.subplots(len(unique_labels), 1, figsize=(16.18, 10 * len(unique_labels)), sharex=True)
-    if len(unique_labels) == 1:
-        all_axes = [all_axes]
+    fig, axis1 = plt.subplots(figsize=(16.18, 10))
+    axis2 = axis1.twinx()
 
-    axes_list: list[tuple[plt.Axes, plt.Axes]] = []
-    # One subplot per label, each with a twinx axis for potential/current.
-    for index, (group, axis) in enumerate(zip(unique_labels, all_axes)):
-        mask = labels == group
+    # Draw one current/potential series pair per curve-index group.
+    # Color encodes the signal axis; marker encodes curve-index group.
+    for index, curve_index in enumerate(unique_curve_indices):
+        mask = curve_indices == curve_index
         t_group = time_values[mask]
-        y_group = current_values[mask]
-        x_group = potential_values[mask]
+        i_group = current_values[mask]
+        v_group = potential_values[mask]
 
-        axis1 = axis
-        axis1.set_ylabel("Current\n(nA)", color=y_colors[index % len(y_colors)])
-        y_plot = axis1.scatter(
-            t_group,
-            y_group,
-            color=y_colors[index % len(y_colors)],
-            marker=y_markers[index % len(y_markers)],
-            label="Current",
-            s=150,
+        if len(t_group) == 0:
+            continue
+
+        order = np.argsort(t_group)
+        t_sorted = t_group[order]
+        i_sorted = i_group[order]
+        v_sorted = v_group[order]
+        marker = marker_styles[index % len(marker_styles)]
+
+        axis1.plot(
+            t_sorted,
+            i_sorted,
+            color=current_color,
+            marker=marker,
+            linestyle="-",
+            linewidth=1.8,
+            alpha=0.9,
         )
-        axis1.tick_params(axis="y", labelcolor=y_colors[index % len(y_colors)])
-
-        axis2 = axis1.twinx()
-        axis2.set_ylabel("Potential\n(V)", color=x_colors[index % len(x_colors)])
-        x_plot = axis2.scatter(
-            t_group,
-            x_group,
-            color=x_colors[index % len(x_colors)],
-            marker=x_markers[index % len(x_markers)],
-            label="Potential",
-            s=150,
+        axis2.plot(
+            t_sorted,
+            v_sorted,
+            color=potential_color,
+            marker=marker,
+            linestyle="-",
+            linewidth=1.4,
+            alpha=0.9,
         )
-        axis2.tick_params(axis="y", labelcolor=x_colors[index % len(x_colors)])
 
-        if len(unique_labels) > 1:
-            axis1.text(0.02, 0.9, f"Group {group}", transform=axis1.transAxes, bbox=dict(facecolor="white", alpha=0.8))
+    axis1.set_ylabel("Current\n(nA)", color=current_color)
+    axis2.set_ylabel("Potential\n(V)", color=potential_color)
+    axis1.tick_params(axis="y", colors=current_color)
+    axis2.tick_params(axis="y", colors=potential_color)
 
-        axis1.legend([y_plot, x_plot], [line.get_label() for line in [y_plot, x_plot]], bbox_to_anchor=(1, 1), loc="upper left")
-        _make_pretty(axis1)
-        axes_list.append((axis1, axis2))
+    # Legend: marker maps to curve_index groups only.
+    curve_handles = [
+        Line2D(
+            [0],
+            [0],
+            color="black",
+            marker=marker_styles[i % len(marker_styles)],
+            linestyle="None",
+            markersize=8,
+            label=f"curve_index={int(curve_idx)}",
+        )
+        for i, curve_idx in enumerate(unique_curve_indices)
+    ]
+    axis1.legend(handles=curve_handles, loc="upper left", framealpha=0.92)
 
-    axes_list[-1][0].set_xlabel("Timestamp\n(s)")
-    fig.suptitle("Individual Time-Drift of Current and Potential")
+    x_label = "Sweep" if time_column == "sweep" else "Curve index"
+    axis1.set_xlabel(x_label)
+    _make_pretty(axis1)
+    fig.suptitle("Peak Coordinate Drift vs Time")
     fig.tight_layout()
-    tagged_filename = f"{measurement_index}_peak_coords_dual_axis_vs_time.png"
+    tagged_filename = output_filename or f"{measurement_index}_peak_coords_dual_axis_vs_time.png"
     save_plot(fig, output_dir, tagged_filename)
     plt.close(fig)
 
@@ -434,13 +485,13 @@ def render_overlay_scans(measurement: Measurement, output_dir: Path, measurement
 
         label = str(sweep.qualifiers.get("Label", "Group 0"))
         peaks = np.asarray(sweep.extracted_peak_parameters.get("peak_indices", []), dtype=int)
-        scan_order = float(sweep.qualifiers.get("Timestamp", sweep.qualifiers.get("ScanOrder", 0.0)))
-        grouped_traces.setdefault(label, []).append((frame["V"].to_numpy(), frame["I_corrected"].to_numpy(), peaks, scan_order))
+        sweep_order = float(sweep.qualifiers.get("CurveIndex", 0.0))
+        grouped_traces.setdefault(label, []).append((frame["V"].to_numpy(), frame["I_corrected"].to_numpy(), peaks, sweep_order))
 
     if not grouped_traces:
         return
 
-    # For each label group: sort by scan order, draw trace + peaks + colorbar.
+    # For each label group: sort by sweep index, draw trace + peaks + colorbar.
     figures: list[plt.Figure] = []
     axes: list[plt.Axes] = []
     for label, traces in grouped_traces.items():
@@ -451,8 +502,8 @@ def render_overlay_scans(measurement: Measurement, output_dir: Path, measurement
         time_values = [trace[3] for trace in traces]
         norm_data = Normalize(vmin=min(time_values), vmax=max(time_values))
 
-        for x_values, y_values, peak_indices, scan_order in traces:
-            normalized_time = norm_data(scan_order)
+        for x_values, y_values, peak_indices, sweep_order in traces:
+            normalized_time = norm_data(sweep_order)
             scaled_time = cmap_range[0] + (cmap_range[1] - cmap_range[0]) * normalized_time
             color = cmap(scaled_time)
             axis.scatter(x_values, y_values, color=color, label="_nolegend_", s=120)
@@ -465,7 +516,7 @@ def render_overlay_scans(measurement: Measurement, output_dir: Path, measurement
         sm = ScalarMappable(norm=norm_data, cmap=subset_cmap)
         sm.set_array([])
         cbar = plt.colorbar(sm, ax=axis)
-        cbar.set_label("Time (arbitrary units)")
+        cbar.set_label("Sweep index (curve_index)")
 
         axis.scatter([], [], marker="x", c="red", s=500, linewidths=2, label=f"{label} Peaks")
         axis.legend(loc="upper left", bbox_to_anchor=(0.05, -0.1), fontsize=16)
@@ -473,7 +524,7 @@ def render_overlay_scans(measurement: Measurement, output_dir: Path, measurement
             axis,
             x_title="Potential\n(V)",
             y_title="Current\n(nA)",
-            title=f"Overlayed Scans with Time as Colour-Factor\n(Label : {label})",
+            title=f"Overlayed Scans with Sweep Index as Colour-Factor\n(Label : {label})",
         )
         tagged_filename = f"{measurement_index}_{_safe_name(label)}_overlay_scans_tagged_peaks.png"
         save_plot(fig, output_dir, tagged_filename)
@@ -486,9 +537,9 @@ def render_preprocessing_overview(measurement: Measurement, output_dir: Path, me
     """Render side-by-side preprocessing diagnostic plots.
 
     Left subplot overlays ``I_processing``, ``I_smoothed``, and the baseline
-    estimate for every sweep in the measurement, coloured by scan order.
+    estimate for every sweep in the measurement, coloured by sweep index.
     Right subplot shows the baseline-subtracted ``I_corrected`` trace for the
-    same sweeps.  A shared colorbar encodes scan-order (timestamp).
+    same sweeps.  A shared colorbar encodes sweep index.
 
     :param measurement: Measurement with processed sweeps.
     :type measurement: Measurement
@@ -508,13 +559,13 @@ def render_preprocessing_overview(measurement: Measurement, output_dir: Path, me
         required = {"V", "I_processing", "I_smoothed", "baseline", "I_corrected"}
         if not required.issubset(frame.columns):
             continue
-        scan_order = float(sweep.qualifiers.get("Timestamp", sweep.qualifiers.get("ScanOrder", 0.0)))
-        sweeps_data.append((frame, scan_order))
+        sweep_order = float(sweep.qualifiers.get("CurveIndex", 0.0))
+        sweeps_data.append((frame, sweep_order))
 
     if not sweeps_data:
         return
 
-    # Sort chronologically so the colormap encodes actual scan progression.
+    # Sort by sweep index so the colormap encodes progression consistently.
     sweeps_data.sort(key=lambda item: item[1])
     time_values = [s[1] for s in sweeps_data]
     norm = Normalize(vmin=min(time_values), vmax=max(time_values))
@@ -522,8 +573,8 @@ def render_preprocessing_overview(measurement: Measurement, output_dir: Path, me
 
     fig, (ax_left, ax_right) = plt.subplots(1, 2, figsize=(18, 7), layout="constrained")
 
-    for frame, scan_order in sweeps_data:
-        color = cmap(norm(scan_order))
+    for frame, sweep_order in sweeps_data:
+        color = cmap(norm(sweep_order))
         v = frame["V"].to_numpy(dtype=float)
         # Raw sign-normalized trace: thin and semi-transparent for context.
         ax_left.plot(v, frame["I_processing"].to_numpy(dtype=float),
@@ -555,7 +606,7 @@ def render_preprocessing_overview(measurement: Measurement, output_dir: Path, me
     sm = ScalarMappable(norm=norm, cmap=cmap)
     sm.set_array([])
     cbar = fig.colorbar(sm, ax=[ax_left, ax_right], shrink=0.82, pad=0.02)
-    cbar.set_label("Scan order (timestamp)", fontsize=11)
+    cbar.set_label("Sweep index (curve_index)", fontsize=11)
 
     _make_pretty(ax_left,
                  x_title="Potential (V)",
@@ -566,7 +617,7 @@ def render_preprocessing_overview(measurement: Measurement, output_dir: Path, me
                  y_title="Current (A)",
                  title="Baseline-Subtracted Voltammogram")
 
-    fig.suptitle(f"Preprocessing Overview — Measurement {measurement_index}",
+    fig.suptitle(f"Preprocessing Overview — Sweep {measurement_index}",
                  fontsize=14, fontweight="bold")
 
     tagged_filename = f"{measurement_index}_preprocessing_overview.png"

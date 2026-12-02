@@ -11,6 +11,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.gridspec import GridSpec
 from matplotlib.patches import Ellipse
+from matplotlib.ticker import FuncFormatter
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -48,6 +49,7 @@ class ExploreTab(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._dataframe: pd.DataFrame | None = None
+        self._last_scatter_frame: pd.DataFrame | None = None
         self._last_scatter_xy: tuple[np.ndarray, np.ndarray] | None = None
         self._last_scatter_columns: tuple[str, str] | None = None
         self._plot_data_subset: pd.DataFrame | None = None
@@ -57,7 +59,23 @@ class ExploreTab(QWidget):
         self._table_filters: list[dict[str, object]] = []
         self._fit_service = FitService()
         self._fit_stats_dialog: QDialog | None = None
+        self._fit_manager_dialog: QDialog | None = None
+        self._fit_overlays: list[dict[str, object]] = []
+        self._fit_color_index: int = 0
+        self._scatter_hue_column: str | None = None
+        self._scatter_hue_values: list[str] = []
+        self._fit_selected_hues: set[str] = set()
         self._box_stats_summary_text: str | None = None
+        self._default_plot_title: str = "Plot preview"
+        self._default_plot_x_label: str = ""
+        self._default_plot_y_label: str = ""
+        self._plot_title_override: str | None = None
+        self._plot_x_label_override: str | None = None
+        self._plot_y_label_override: str | None = None
+        self._plot_xmin_override: float | None = None
+        self._plot_xmax_override: float | None = None
+        self._plot_ymin_override: float | None = None
+        self._plot_ymax_override: float | None = None
         self._pairplot_dialog: QDialog | None = None
         self._active_table_filters_dialog: QDialog | None = None
         self._gaussian_marginals_dialog: QDialog | None = None
@@ -162,6 +180,40 @@ class ExploreTab(QWidget):
         self._plot_type_combo.setEnabled(False)
         plot_layout.addWidget(self._plot_type_combo)
 
+        self._plot_filter_controls = QWidget()
+        plot_filter_layout = QGridLayout(self._plot_filter_controls)
+        plot_filter_layout.setContentsMargins(0, 0, 0, 0)
+        plot_filter_layout.setHorizontalSpacing(8)
+        plot_filter_layout.setVerticalSpacing(6)
+        plot_filter_layout.addWidget(QLabel("Filter column"), 0, 0)
+        self._plot_filter_column_combo = QComboBox()
+        self._plot_filter_column_combo.setEnabled(False)
+        self._plot_filter_column_combo.currentIndexChanged.connect(self._on_plot_filter_column_changed)
+        plot_filter_layout.addWidget(self._plot_filter_column_combo, 0, 1)
+
+        plot_filter_layout.addWidget(QLabel("Filter type"), 1, 0)
+        self._plot_filter_type_combo = QComboBox()
+        self._plot_filter_type_combo.addItems(["(none)", "equal to", "greater than", "less than", "between"])
+        self._plot_filter_type_combo.setEnabled(False)
+        self._plot_filter_type_combo.currentIndexChanged.connect(self._on_plot_filter_type_changed)
+        plot_filter_layout.addWidget(self._plot_filter_type_combo, 1, 1)
+
+        self._plot_filter_value_label = QLabel("Value")
+        plot_filter_layout.addWidget(self._plot_filter_value_label, 2, 0)
+        self._plot_filter_value_edit = QLineEdit()
+        self._plot_filter_value_edit.setPlaceholderText("For equal to: comma-separated values")
+        self._plot_filter_value_edit.setEnabled(False)
+        plot_filter_layout.addWidget(self._plot_filter_value_edit, 2, 1)
+
+        self._plot_filter_second_value_label = QLabel("Second value")
+        self._plot_filter_second_value_label.setVisible(False)
+        plot_filter_layout.addWidget(self._plot_filter_second_value_label, 3, 0)
+        self._plot_filter_second_value_edit = QLineEdit()
+        self._plot_filter_second_value_edit.setVisible(False)
+        self._plot_filter_second_value_edit.setEnabled(False)
+        plot_filter_layout.addWidget(self._plot_filter_second_value_edit, 3, 1)
+        plot_layout.addWidget(self._plot_filter_controls)
+
         self._scatter_controls = QWidget()
         scatter_layout = QGridLayout(self._scatter_controls)
         scatter_layout.setContentsMargins(0, 0, 0, 0)
@@ -180,7 +232,7 @@ class ExploreTab(QWidget):
         self._fit_model_label = QLabel("Fit model")
         scatter_layout.addWidget(self._fit_model_label, 3, 0)
         self._fit_model_combo = QComboBox()
-        self._fit_model_combo.addItems(["Polynomial", "Power", "Custom"])
+        self._fit_model_combo.addItems(["Polynomial", "Power", "Constant / Average", "Custom"])
         self._fit_model_combo.currentIndexChanged.connect(self._on_fit_model_changed)
         scatter_layout.addWidget(self._fit_model_combo, 3, 1)
 
@@ -205,6 +257,16 @@ class ExploreTab(QWidget):
         self._fit_custom_params_edit.setPlaceholderText("Comma-separated, e.g. a,b,c")
         self._fit_custom_params_edit.setText("a,b")
         scatter_layout.addWidget(self._fit_custom_params_edit, 6, 1)
+
+        self._fit_hue_button = QPushButton("Select hues to fit")
+        self._fit_hue_button.clicked.connect(self._open_fit_hue_selector)
+        self._fit_hue_button.setEnabled(False)
+        scatter_layout.addWidget(self._fit_hue_button, 7, 0, 1, 2)
+
+        self._fit_hue_status = QLabel("Hue fit selection: all rows")
+        self._fit_hue_status.setWordWrap(True)
+        self._fit_hue_status.setStyleSheet("color: #6f6f6f; font-size: 11px;")
+        scatter_layout.addWidget(self._fit_hue_status, 8, 0, 1, 2)
         plot_layout.addWidget(self._scatter_controls)
 
         self._hist_controls = QWidget()
@@ -279,6 +341,12 @@ class ExploreTab(QWidget):
         self._add_fit_button.setVisible(False)
         actions_grid.addWidget(self._add_fit_button, 1, 0)
 
+        self._manage_fits_button = QPushButton("Manage fits")
+        self._manage_fits_button.clicked.connect(self._open_manage_fits_dialog)
+        self._manage_fits_button.setEnabled(False)
+        self._manage_fits_button.setVisible(False)
+        actions_grid.addWidget(self._manage_fits_button, 2, 0)
+
         self._export_plot_button = QPushButton("Export plot image")
         self._export_plot_button.clicked.connect(self._export_plot)
         self._export_plot_button.setEnabled(False)
@@ -312,6 +380,13 @@ class ExploreTab(QWidget):
         self._canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         plot_card_right_layout.addWidget(self._canvas)
         right_layout.addWidget(plot_card_right, 2)
+
+        plot_format_row = QHBoxLayout()
+        plot_format_row.addStretch(1)
+        self._plot_format_button = QPushButton("Plot Format")
+        self._plot_format_button.clicked.connect(self._open_plot_format_dialog)
+        right_layout.addLayout(plot_format_row)
+        plot_format_row.addWidget(self._plot_format_button)
 
         tables_row = QWidget()
         tables_row_layout = QHBoxLayout(tables_row)
@@ -386,6 +461,7 @@ class ExploreTab(QWidget):
         self._apply_publication_style()
         self._on_plot_type_changed()
         self._on_fit_model_changed()
+        self._on_plot_filter_type_changed()
 
     def _make_card(self) -> QFrame:
         card = QFrame(self)
@@ -432,6 +508,9 @@ class ExploreTab(QWidget):
         self._populate_table_preview(frame)
 
         self._plot_type_combo.setEnabled(True)
+        self._plot_filter_column_combo.setEnabled(True)
+        self._plot_filter_type_combo.setEnabled(True)
+        self._plot_filter_value_edit.setEnabled(True)
         self._generate_plot_button.setEnabled(True)
         self._clear_plot_button.setEnabled(True)
         self._create_new_table_button.setEnabled(True)
@@ -441,6 +520,13 @@ class ExploreTab(QWidget):
         self._box_stats_summary_text = None
         self._box_stats_button.setEnabled(False)
         self._plot_data_subset = None
+        self._fit_overlays = []
+        self._fit_color_index = 0
+        self._scatter_hue_column = None
+        self._scatter_hue_values = []
+        self._fit_selected_hues = set()
+        self._fit_hue_button.setEnabled(False)
+        self._refresh_fit_hue_status()
         self._derived_base_table = None
         self._derived_table = None
         self._derived_keep_columns = []
@@ -460,6 +546,10 @@ class ExploreTab(QWidget):
         self._dataset_row.setVisible(False)
         self._dataset_combo.setCurrentText("Original data")
         self._dataset_combo.setEnabled(False)
+        self._plot_filter_type_combo.setCurrentText("(none)")
+        self._plot_filter_value_edit.clear()
+        self._plot_filter_second_value_edit.clear()
+        self._on_plot_filter_type_changed()
         self._update_scatter_fit_controls_visibility()
         self._log_message(f"Loaded table from {source}")
 
@@ -485,6 +575,13 @@ class ExploreTab(QWidget):
         self._pairplot_columns_list.clear()
         for column in columns:
             self._pairplot_columns_list.addItem(QListWidgetItem(column))
+
+        current_filter_column = self._plot_filter_column_combo.currentText().strip()
+        self._plot_filter_column_combo.clear()
+        self._plot_filter_column_combo.addItems(columns)
+        if current_filter_column and current_filter_column in columns:
+            self._plot_filter_column_combo.setCurrentText(current_filter_column)
+        self._on_plot_filter_column_changed()
 
     def _populate_table_preview(self, frame: pd.DataFrame) -> None:
         preview = frame.head(10)
@@ -643,6 +740,121 @@ class ExploreTab(QWidget):
         if selected == "filtered data" and self._derived_table is not None:
             return self._derived_table
         return self._dataframe
+
+    @staticmethod
+    def _is_numeric_column(frame: pd.DataFrame, column_name: str) -> bool:
+        if column_name not in frame.columns:
+            return False
+        series = frame[column_name].dropna()
+        if series.empty:
+            return False
+        numeric = pd.to_numeric(series, errors="coerce")
+        return bool(numeric.notna().all())
+
+    def _on_plot_filter_column_changed(self) -> None:
+        frame = self._get_selected_plot_dataset()
+        if frame is None:
+            return
+
+        operator = self._plot_filter_type_combo.currentText().strip().lower()
+        column_name = self._plot_filter_column_combo.currentText().strip()
+        if operator in {"greater than", "less than", "between"} and not self._is_numeric_column(frame, column_name):
+            self._plot_filter_type_combo.blockSignals(True)
+            self._plot_filter_type_combo.setCurrentText("equal to")
+            self._plot_filter_type_combo.blockSignals(False)
+            self._on_plot_filter_type_changed()
+            self._log_message(
+                f"Plot filter switched to 'equal to' because column '{column_name}' is non-numeric."
+            )
+
+    def _on_plot_filter_type_changed(self) -> None:
+        operator = self._plot_filter_type_combo.currentText().strip().lower()
+        is_between = operator == "between"
+        is_none = operator == "(none)"
+
+        self._plot_filter_second_value_label.setVisible(is_between)
+        self._plot_filter_second_value_edit.setVisible(is_between)
+        self._plot_filter_second_value_edit.setEnabled(is_between)
+        self._plot_filter_value_edit.setEnabled(not is_none)
+
+        if operator == "equal to":
+            self._plot_filter_value_label.setText("Value")
+            self._plot_filter_value_edit.setPlaceholderText("For equal to: comma-separated values")
+        elif operator in {"greater than", "less than"}:
+            self._plot_filter_value_label.setText("Value")
+            self._plot_filter_value_edit.setPlaceholderText("Numeric value")
+        elif operator == "between":
+            self._plot_filter_value_label.setText("Lower value")
+            self._plot_filter_value_edit.setPlaceholderText("Numeric lower bound")
+            self._plot_filter_second_value_edit.setPlaceholderText("Numeric upper bound")
+        else:
+            self._plot_filter_value_label.setText("Value")
+            self._plot_filter_value_edit.setPlaceholderText("Filter disabled")
+
+    def _apply_plot_filter(self, frame: pd.DataFrame) -> pd.DataFrame:
+        column_name = self._plot_filter_column_combo.currentText().strip()
+        operator = self._plot_filter_type_combo.currentText().strip().lower()
+        value_text = self._plot_filter_value_edit.text().strip()
+        second_value_text = self._plot_filter_second_value_edit.text().strip()
+
+        if operator == "(none)":
+            return frame
+        if not column_name:
+            raise ValueError("Select a filter column in Choose plot type.")
+        if column_name not in frame.columns:
+            raise ValueError(f"Plot filter column '{column_name}' is not in the active dataset.")
+
+        if operator == "equal to":
+            if not value_text:
+                raise ValueError("Enter one or more filter values for 'equal to'.")
+            target_values = [value.strip() for value in value_text.split(",") if value.strip()]
+            if not target_values:
+                raise ValueError("Enter one or more filter values for 'equal to'.")
+
+            series = frame[column_name]
+            mask = series.astype(str).isin(target_values)
+            numeric_targets: list[float] = []
+            for value in target_values:
+                try:
+                    numeric_targets.append(float(value))
+                except Exception:
+                    pass
+            if numeric_targets:
+                numeric_series = pd.to_numeric(series, errors="coerce")
+                mask = mask | numeric_series.isin(numeric_targets)
+            return frame[mask]
+
+        if not self._is_numeric_column(frame, column_name):
+            raise ValueError(
+                f"Filter type '{operator}' requires a numeric column. "
+                f"Column '{column_name}' is not numeric."
+            )
+
+        numeric_series = pd.to_numeric(frame[column_name], errors="coerce")
+        if operator == "greater than":
+            try:
+                threshold = float(value_text)
+            except Exception as exc:
+                raise ValueError("Enter a numeric value for 'greater than'.") from exc
+            return frame[numeric_series > threshold]
+
+        if operator == "less than":
+            try:
+                threshold = float(value_text)
+            except Exception as exc:
+                raise ValueError("Enter a numeric value for 'less than'.") from exc
+            return frame[numeric_series < threshold]
+
+        if operator == "between":
+            try:
+                lower_raw = float(value_text)
+                upper_raw = float(second_value_text)
+            except Exception as exc:
+                raise ValueError("Enter numeric lower and upper values for 'between'.") from exc
+            lower, upper = sorted((lower_raw, upper_raw))
+            return frame[(numeric_series >= lower) & (numeric_series <= upper)]
+
+        raise ValueError(f"Unsupported filter type: {operator}")
 
     def _apply_single_filter(self, frame: pd.DataFrame, filter_spec: dict[str, object]) -> pd.DataFrame:
         """Apply one filter spec to a frame and return filtered rows."""
@@ -831,8 +1043,10 @@ class ExploreTab(QWidget):
         self._box_stats_button.setEnabled(is_boxplot and self._box_stats_summary_text is not None)
         self._add_contours_button.setVisible(is_scatter)
         self._add_fit_button.setVisible(is_scatter)
+        self._manage_fits_button.setVisible(is_scatter)
         self._add_contours_button.setEnabled(is_scatter and self._last_scatter_xy is not None)
         self._add_fit_button.setEnabled(is_scatter and self._last_scatter_xy is not None)
+        self._manage_fits_button.setEnabled(is_scatter and len(self._fit_overlays) > 0)
         self._update_scatter_fit_controls_visibility()
 
     def _generate_plot(self) -> None:
@@ -864,6 +1078,7 @@ class ExploreTab(QWidget):
         has_scatter_data = plot_type == "scatterplot" and self._last_scatter_xy is not None
         self._add_contours_button.setEnabled(has_scatter_data)
         self._add_fit_button.setEnabled(has_scatter_data)
+        self._manage_fits_button.setEnabled(has_scatter_data and len(self._fit_overlays) > 0)
         self._update_scatter_fit_controls_visibility()
         if plot_type != "pairplot":
             self._canvas.draw_idle()
@@ -872,6 +1087,7 @@ class ExploreTab(QWidget):
         frame = self._get_selected_plot_dataset()
         if frame is None:
             return
+        frame = self._apply_plot_filter(frame)
 
         x_column = self._scatter_x_combo.currentText()
         y_column = self._scatter_y_combo.currentText()
@@ -896,18 +1112,32 @@ class ExploreTab(QWidget):
         if hue_column and hue_column != "(None)":
             used_columns.append(hue_column)
         self._plot_data_subset = plot_frame[used_columns].copy()
+        self._last_scatter_frame = plot_frame.copy()
 
         self._last_scatter_xy = (
             plot_frame[x_column].to_numpy(dtype=float),
             plot_frame[y_column].to_numpy(dtype=float),
         )
         self._last_scatter_columns = (x_column, y_column)
-        self._reset_axis(title=f"Scatterplot: {y_column} vs {x_column}", x_label=x_column, y_label=y_column)
+        self._reset_axis(title=f"{y_column} vs {x_column}", x_label=x_column, y_label=y_column)
+        self._apply_numeric_axis_formatter(x_numeric=True, y_numeric=True)
 
         if hue_column and hue_column != "(None)":
             categories = plot_frame[hue_column].astype("string").fillna("NA")
             unique_categories = categories.unique().tolist()
             colors = self._categorical_colors(len(unique_categories))
+            self._scatter_hue_column = hue_column
+            self._scatter_hue_values = [str(category) for category in unique_categories]
+            if not self._fit_selected_hues:
+                self._fit_selected_hues = set(self._scatter_hue_values)
+            else:
+                self._fit_selected_hues = {
+                    value for value in self._fit_selected_hues if value in set(self._scatter_hue_values)
+                }
+                if not self._fit_selected_hues:
+                    self._fit_selected_hues = set(self._scatter_hue_values)
+            self._fit_hue_button.setEnabled(True)
+            self._refresh_fit_hue_status()
 
             for color, category in zip(colors, unique_categories, strict=False):
                 mask = categories == category
@@ -932,15 +1162,25 @@ class ExploreTab(QWidget):
                 linewidths=0.5,
                 color="#1f77b4",
             )
+            self._scatter_hue_column = None
+            self._scatter_hue_values = []
+            self._fit_selected_hues = set()
+            self._fit_hue_button.setEnabled(False)
+            self._refresh_fit_hue_status()
 
         self._box_stats_summary_text = None
         self._box_stats_button.setEnabled(False)
+        self._fit_overlays = []
+        self._fit_color_index = 0
+        self._manage_fits_button.setEnabled(False)
+        self._apply_plot_limit_overrides()
         self._log_message(f"Generated scatter plot with x={x_column}, y={y_column}, hue={hue_column}")
 
     def _plot_histogram(self) -> None:
         frame = self._get_selected_plot_dataset()
         if frame is None:
             return
+        frame = self._apply_plot_filter(frame)
 
         value_column = self._hist_value_combo.currentText()
         if not value_column:
@@ -954,22 +1194,34 @@ class ExploreTab(QWidget):
         hist_subset = hist_subset.dropna(subset=[value_column])
         self._plot_data_subset = hist_subset
 
-        self._reset_axis(title=f"Histogram: {value_column}", x_label=value_column, y_label="Count")
+        self._reset_axis(title=f"{value_column}", x_label=value_column, y_label="Count")
+        self._apply_numeric_axis_formatter(x_numeric=True, y_numeric=True)
         bins = min(max(int(np.sqrt(values.size)), 8), 50)
         self._axis.hist(values, bins=bins, color="#2563eb", edgecolor="#0f172a", linewidth=0.8, alpha=0.88)
 
         self._last_scatter_xy = None
+        self._last_scatter_frame = None
         self._last_scatter_columns = None
         self._box_stats_summary_text = None
         self._box_stats_button.setEnabled(False)
         self._add_fit_button.setEnabled(False)
         self._add_contours_button.setEnabled(False)
+        self._manage_fits_button.setEnabled(False)
+        self._fit_overlays = []
+        self._fit_color_index = 0
+        self._scatter_hue_column = None
+        self._scatter_hue_values = []
+        self._fit_selected_hues = set()
+        self._fit_hue_button.setEnabled(False)
+        self._refresh_fit_hue_status()
+        self._apply_plot_limit_overrides()
         self._log_message(f"Generated histogram for {value_column}")
 
     def _plot_boxplot(self) -> None:
         frame = self._get_selected_plot_dataset()
         if frame is None:
             return
+        frame = self._apply_plot_filter(frame)
 
         category_column = self._box_hue_combo.currentText()
         value_column = self._box_value_combo.currentText()
@@ -990,7 +1242,8 @@ class ExploreTab(QWidget):
         labels = [str(name) for name, _ in frame.groupby(category_column)]
         colors = self._categorical_colors(len(groups))
 
-        self._reset_axis(title=f"Boxplot: {value_column} by {category_column}", x_label=category_column, y_label=value_column)
+        self._reset_axis(title=f"{value_column} by {category_column}", x_label=category_column, y_label=value_column)
+        self._apply_numeric_axis_formatter(x_numeric=False, y_numeric=True)
         boxplot_kwargs = {
             "patch_artist": True,
             "medianprops": {"color": "#111827", "linewidth": 1.6},
@@ -1010,11 +1263,21 @@ class ExploreTab(QWidget):
 
         self._axis.tick_params(axis="x", rotation=25)
         self._last_scatter_xy = None
+        self._last_scatter_frame = None
         self._last_scatter_columns = None
         self._box_stats_summary_text = self._boxplot_statistics_text(frame, category_column, value_column)
         self._box_stats_button.setEnabled(True)
         self._add_fit_button.setEnabled(False)
         self._add_contours_button.setEnabled(False)
+        self._manage_fits_button.setEnabled(False)
+        self._fit_overlays = []
+        self._fit_color_index = 0
+        self._scatter_hue_column = None
+        self._scatter_hue_values = []
+        self._fit_selected_hues = set()
+        self._fit_hue_button.setEnabled(False)
+        self._refresh_fit_hue_status()
+        self._apply_plot_limit_overrides()
         self._log_message(f"Generated boxplot for value={value_column} grouped by {category_column}")
 
     def _on_fit_model_changed(self) -> None:
@@ -1043,6 +1306,204 @@ class ExploreTab(QWidget):
         """Refresh visibility for fit model and model-specific parameter inputs."""
         self._on_fit_model_changed()
 
+    def _next_fit_color(self) -> tuple[float, float, float, float]:
+        """Return a deterministic rotating color for fit overlays."""
+        cmap = colormaps.get_cmap("tab10")
+        color = cmap(self._fit_color_index % 10)
+        self._fit_color_index += 1
+        return color
+
+    def _refresh_plot_legend(self) -> None:
+        """Rebuild legend from current visible artists if any exist."""
+        handles, labels = self._axis.get_legend_handles_labels()
+        if handles and labels:
+            self._axis.legend(loc="best", frameon=True, fontsize=9)
+        else:
+            legend = self._axis.get_legend()
+            if legend is not None:
+                legend.remove()
+
+    def _fit_stats_dataframe(self) -> pd.DataFrame:
+        """Build a tabular fit summary for export."""
+        rows: list[dict[str, object]] = []
+        for overlay in self._fit_overlays:
+            fit_result = overlay.get("fit_result")
+            if fit_result is None:
+                continue
+
+            parameter_names = list(getattr(fit_result, "parameter_names", []) or [])
+            parameter_values = list(getattr(fit_result, "parameter_values", []) or [])
+            parameter_text = ", ".join(
+                f"{name}={float(value):.10g}"
+                for name, value in zip(parameter_names, parameter_values, strict=False)
+            )
+
+            row = {
+                "fit_label": str(overlay.get("label", "")),
+                "model_name": str(getattr(fit_result, "model_name", "")),
+                "hue_column": str(overlay.get("hue_column", "")),
+                "hue_value": str(overlay.get("hue_value", "")),
+                "equation": str(getattr(fit_result, "display_equation", "")),
+                "residual_std": getattr(fit_result, "residual_std", np.nan),
+                "dof": getattr(fit_result, "dof", np.nan),
+                "fit_method": str(getattr(fit_result, "fit_method", "")),
+                "parameters": parameter_text,
+            }
+            rows.append(row)
+
+        return pd.DataFrame(rows)
+
+    def _refresh_fit_hue_status(self) -> None:
+        """Update the hue-fit status note under scatter controls."""
+        if not self._scatter_hue_column or not self._scatter_hue_values:
+            self._fit_hue_status.setText("Hue fit selection: all rows")
+            return
+
+        selected_count = len(self._fit_selected_hues)
+        total_count = len(self._scatter_hue_values)
+        if selected_count >= total_count:
+            self._fit_hue_status.setText(
+                f"Hue fit selection ({self._scatter_hue_column}): all groups"
+            )
+            return
+
+        selected_labels = [value for value in self._scatter_hue_values if value in self._fit_selected_hues]
+        selected_text = ", ".join(selected_labels)
+        self._fit_hue_status.setText(
+            f"Hue fit selection ({self._scatter_hue_column}): {selected_count}/{total_count} selected"
+            + (f" [{selected_text}]" if selected_text else "")
+        )
+
+    def _open_fit_hue_selector(self) -> None:
+        """Open popup to choose which hue groups should receive model fits."""
+        if not self._scatter_hue_column or not self._scatter_hue_values:
+            QMessageBox.information(
+                self,
+                "No hue groups",
+                "Generate a scatterplot with a hue/category column first.",
+            )
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Select Hues To Fit")
+        dialog.resize(760, 420)
+        dialog.setModal(False)
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        title = QLabel(f"Hue column: {self._scatter_hue_column}")
+        title.setObjectName("sectionTitle")
+        layout.addWidget(title)
+
+        table = QTableWidget(dialog)
+        table.setColumnCount(2)
+        table.setHorizontalHeaderLabels(["Fit", "Hue value"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table.setRowCount(len(self._scatter_hue_values))
+
+        for row_index, hue_value in enumerate(self._scatter_hue_values):
+            checkbox_item = QTableWidgetItem("")
+            checkbox_item.setFlags(
+                Qt.ItemFlag.ItemIsUserCheckable
+                | Qt.ItemFlag.ItemIsEnabled
+                | Qt.ItemFlag.ItemIsSelectable
+            )
+            checked = hue_value in self._fit_selected_hues
+            checkbox_item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+            table.setItem(row_index, 0, checkbox_item)
+            table.setItem(row_index, 1, QTableWidgetItem(hue_value))
+
+        layout.addWidget(table, 1)
+
+        buttons_row = QHBoxLayout()
+        select_all_button = QPushButton("Select all")
+        unselect_all_button = QPushButton("Unselect all")
+        confirm_button = QPushButton("Confirm")
+
+        def set_all(state: Qt.CheckState) -> None:
+            for row_index in range(table.rowCount()):
+                item = table.item(row_index, 0)
+                if item is not None:
+                    item.setCheckState(state)
+
+        def confirm_selection() -> None:
+            selected_hues: set[str] = set()
+            for row_index, hue_value in enumerate(self._scatter_hue_values):
+                item = table.item(row_index, 0)
+                if item is not None and item.checkState() == Qt.CheckState.Checked:
+                    selected_hues.add(hue_value)
+            if not selected_hues:
+                QMessageBox.warning(dialog, "No hues selected", "Select at least one hue to fit.")
+                return
+            self._fit_selected_hues = selected_hues
+            self._refresh_fit_hue_status()
+            dialog.accept()
+
+        select_all_button.clicked.connect(lambda: set_all(Qt.CheckState.Checked))
+        unselect_all_button.clicked.connect(lambda: set_all(Qt.CheckState.Unchecked))
+        confirm_button.clicked.connect(confirm_selection)
+
+        buttons_row.addWidget(select_all_button)
+        buttons_row.addWidget(unselect_all_button)
+        buttons_row.addStretch(1)
+        buttons_row.addWidget(confirm_button)
+        layout.addLayout(buttons_row)
+
+        dialog.show()
+
+    def _fit_result_for_model(self, x_values: np.ndarray, y_values: np.ndarray):
+        """Fit selected model to provided x/y vectors and return fitting result."""
+        fit_model = self._fit_model_combo.currentText().strip().lower()
+        if fit_model == "polynomial":
+            order = int(self._fit_poly_order_spin.value())
+            return self._fit_service.fit_polynomial(x_values, y_values, order=order)
+        if fit_model == "power":
+            return self._fit_service.fit_power_law(x_values, y_values)
+        if fit_model == "constant / average":
+            return self._fit_service.fit_constant_average(x_values, y_values)
+        if fit_model == "custom":
+            expression = self._fit_custom_expression_edit.text().strip()
+            parameter_text = self._fit_custom_params_edit.text().strip()
+            parameter_names = [name.strip() for name in parameter_text.split(",") if name.strip()]
+            return self._fit_service.fit_custom_latex(
+                x_values,
+                y_values,
+                expression,
+                parameter_names=parameter_names or None,
+            )
+        raise ValueError(f"Unsupported fit model: {fit_model}")
+
+    def _append_fit_overlay(self, fit_result, hue_value: str | None = None) -> None:
+        """Add fitted curve artist and metadata for one fit result."""
+        fit_color = self._next_fit_color()
+        fit_number = len(self._fit_overlays) + 1
+        if hue_value is None:
+            fit_label = f"Fit {fit_number}: {fit_result.model_name}"
+        else:
+            fit_label = f"Fit {fit_number}: {fit_result.model_name} [{hue_value}]"
+
+        fit_line = self._axis.plot(
+            fit_result.fitted_x,
+            fit_result.fitted_y,
+            color=fit_color,
+            linewidth=2.2,
+            label=fit_label,
+            zorder=5,
+        )[0]
+        self._fit_overlays.append(
+            {
+                "label": fit_label,
+                "model": fit_result.model_name,
+                "color": fit_color,
+                "artist": fit_line,
+                "fit_result": fit_result,
+                "hue_column": self._scatter_hue_column or "",
+                "hue_value": "" if hue_value is None else hue_value,
+            }
+        )
+
     def _add_scatter_fit(self) -> None:
         """Fit the currently shown scatter data with least-squares and overlay the fit line."""
         if self._last_scatter_xy is None:
@@ -1054,42 +1515,162 @@ class ExploreTab(QWidget):
             QMessageBox.warning(self, "Insufficient data", "At least 3 points are needed to fit a model.")
             return
 
-        fit_model = self._fit_model_combo.currentText().strip().lower()
+        fit_results_for_stats = []
         try:
-            if fit_model == "polynomial":
-                order = int(self._fit_poly_order_spin.value())
-                fit_result = self._fit_service.fit_polynomial(x_values, y_values, order=order)
-            elif fit_model == "power":
-                fit_result = self._fit_service.fit_power_law(x_values, y_values)
-            elif fit_model == "custom":
-                expression = self._fit_custom_expression_edit.text().strip()
-                parameter_text = self._fit_custom_params_edit.text().strip()
-                parameter_names = [name.strip() for name in parameter_text.split(",") if name.strip()]
-                fit_result = self._fit_service.fit_custom_latex(
-                    x_values,
-                    y_values,
-                    expression,
-                    parameter_names=parameter_names or None,
-                )
+            if self._scatter_hue_column and self._last_scatter_frame is not None:
+                selected_hues = [value for value in self._scatter_hue_values if value in self._fit_selected_hues]
+                if not selected_hues:
+                    QMessageBox.warning(self, "No hues selected", "Select at least one hue to fit.")
+                    return
+
+                skipped_hues: list[str] = []
+                for hue_value in selected_hues:
+                    mask = self._last_scatter_frame[self._scatter_hue_column].astype("string").fillna("NA") == hue_value
+                    subset = self._last_scatter_frame.loc[mask]
+                    x_subset = subset[self._last_scatter_columns[0]].to_numpy(dtype=float)
+                    y_subset = subset[self._last_scatter_columns[1]].to_numpy(dtype=float)
+                    if x_subset.size < 3 or y_subset.size < 3:
+                        skipped_hues.append(hue_value)
+                        continue
+
+                    fit_result = self._fit_result_for_model(x_subset, y_subset)
+                    self._append_fit_overlay(fit_result, hue_value=hue_value)
+                    fit_results_for_stats.append((hue_value, fit_result))
+
+                if not fit_results_for_stats:
+                    raise ValueError("No selected hue groups had enough data points to fit (need at least 3 each).")
+
+                if skipped_hues:
+                    self._log_message(
+                        "Skipped fit for hue groups with <3 points: " + ", ".join(skipped_hues)
+                    )
             else:
-                raise ValueError(f"Unsupported fit model: {fit_model}")
+                fit_result = self._fit_result_for_model(x_values, y_values)
+                self._append_fit_overlay(fit_result, hue_value=None)
+                fit_results_for_stats.append((None, fit_result))
         except Exception as exc:
             QMessageBox.critical(self, "Fit failed", str(exc))
             return
 
-        self._axis.plot(
-            fit_result.fitted_x,
-            fit_result.fitted_y,
-            color="#dc2626",
-            linewidth=2.2,
-            label=f"Least-squares fit ({fit_result.model_name})",
-            zorder=5,
-        )
-        self._axis.legend(loc="best", frameon=True, fontsize=9)
+        self._manage_fits_button.setEnabled(True)
+        self._refresh_plot_legend()
+        self._apply_plot_limit_overrides()
         self._canvas.draw()
 
-        self._show_fit_statistics_window(fit_result)
-        self._log_message(f"Added least-squares fit using {fit_result.model_name}")
+        first_result = fit_results_for_stats[0][1]
+        self._show_fit_statistics_window(first_result)
+        if len(fit_results_for_stats) == 1 and fit_results_for_stats[0][0] is None:
+            self._log_message(f"Added least-squares fit using {first_result.model_name}")
+        else:
+            self._log_message(
+                f"Added {len(fit_results_for_stats)} least-squares fit(s) by hue using {first_result.model_name}."
+            )
+
+    def _open_manage_fits_dialog(self) -> None:
+        """Open popup to delete one or more fitted-model overlays."""
+        if not self._fit_overlays:
+            QMessageBox.information(self, "No fits", "No fit overlays are currently shown.")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Manage Fits")
+        dialog.resize(860, 460)
+        dialog.setModal(False)
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        table = QTableWidget(dialog)
+        table.setColumnCount(5)
+        table.setHorizontalHeaderLabels(["Select", "Fit", "Model", "Hue", "Color"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+
+        def render_table() -> None:
+            table.setRowCount(len(self._fit_overlays))
+            for row_index, overlay in enumerate(self._fit_overlays):
+                checkbox_item = QTableWidgetItem("")
+                checkbox_item.setFlags(
+                    Qt.ItemFlag.ItemIsUserCheckable
+                    | Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsSelectable
+                )
+                checkbox_item.setCheckState(Qt.CheckState.Unchecked)
+                table.setItem(row_index, 0, checkbox_item)
+
+                table.setItem(row_index, 1, QTableWidgetItem(str(overlay.get("label", ""))))
+                table.setItem(row_index, 2, QTableWidgetItem(str(overlay.get("model", ""))))
+                hue_value = str(overlay.get("hue_value", ""))
+                table.setItem(row_index, 3, QTableWidgetItem(hue_value if hue_value else "(all rows)"))
+                color_value = overlay.get("color")
+                if isinstance(color_value, tuple) and len(color_value) >= 3:
+                    r = int(max(0.0, min(1.0, float(color_value[0]))) * 255)
+                    g = int(max(0.0, min(1.0, float(color_value[1]))) * 255)
+                    b = int(max(0.0, min(1.0, float(color_value[2]))) * 255)
+                    color_text = f"rgb({r}, {g}, {b})"
+                else:
+                    color_text = str(color_value)
+                table.setItem(row_index, 4, QTableWidgetItem(color_text))
+
+        render_table()
+        layout.addWidget(table, 1)
+
+        buttons_row = QHBoxLayout()
+        select_all_button = QPushButton("Select all")
+        unselect_all_button = QPushButton("Unselect all")
+        delete_selected_button = QPushButton("Delete selected")
+
+        def set_all(state: Qt.CheckState) -> None:
+            for row_index in range(table.rowCount()):
+                item = table.item(row_index, 0)
+                if item is not None:
+                    item.setCheckState(state)
+
+        def delete_selected() -> None:
+            selected_rows: list[int] = []
+            for row_index in range(table.rowCount()):
+                item = table.item(row_index, 0)
+                if item is not None and item.checkState() == Qt.CheckState.Checked:
+                    selected_rows.append(row_index)
+
+            if not selected_rows:
+                return
+
+            removed_count = 0
+            for row_index in sorted(selected_rows, reverse=True):
+                if not (0 <= row_index < len(self._fit_overlays)):
+                    continue
+                overlay = self._fit_overlays.pop(row_index)
+                artist = overlay.get("artist")
+                if artist is not None:
+                    try:
+                        artist.remove()
+                    except Exception:
+                        pass
+                removed_count += 1
+
+            self._manage_fits_button.setEnabled(bool(self._fit_overlays))
+            self._refresh_plot_legend()
+            self._canvas.draw_idle()
+            self._log_message(f"Removed {removed_count} fit overlay(s).")
+
+            if not self._fit_overlays:
+                dialog.accept()
+                return
+            render_table()
+
+        select_all_button.clicked.connect(lambda: set_all(Qt.CheckState.Checked))
+        unselect_all_button.clicked.connect(lambda: set_all(Qt.CheckState.Unchecked))
+        delete_selected_button.clicked.connect(delete_selected)
+
+        buttons_row.addWidget(select_all_button)
+        buttons_row.addWidget(unselect_all_button)
+        buttons_row.addStretch(1)
+        buttons_row.addWidget(delete_selected_button)
+        layout.addLayout(buttons_row)
+
+        self._fit_manager_dialog = dialog
+        dialog.show()
 
     def _show_fit_statistics_window(self, fit_result) -> None:
         """Open a fit-statistics popup containing parameters and covariance entries."""
@@ -1293,6 +1874,7 @@ class ExploreTab(QWidget):
             zorder=6,
         )
         self._axis.legend(loc="best", frameon=True, fontsize=9)
+        self._apply_plot_limit_overrides()
         self._canvas.draw_idle()
 
         self._show_gaussian_marginals_view(
@@ -1452,6 +2034,7 @@ class ExploreTab(QWidget):
         frame = self._get_selected_plot_dataset()
         if frame is None:
             raise ValueError("Load a data table first.")
+        frame = self._apply_plot_filter(frame)
 
         selected_columns = [item.text() for item in self._pairplot_columns_list.selectedItems()]
         if len(selected_columns) < 2:
@@ -1581,6 +2164,7 @@ class ExploreTab(QWidget):
         frame = self._get_selected_plot_dataset()
         if frame is None:
             return
+        frame = self._apply_plot_filter(frame)
 
         x_column = self._hexbin_x_combo.currentText()
         y_column = self._hexbin_y_combo.currentText()
@@ -1599,7 +2183,8 @@ class ExploreTab(QWidget):
 
         x_values = plot_frame[x_column].to_numpy(dtype=float)
         y_values = plot_frame[y_column].to_numpy(dtype=float)
-        self._reset_axis(title=f"Hexbin: {y_column} vs {x_column}", x_label=x_column, y_label=y_column)
+        self._reset_axis(title=f"{y_column} vs {x_column}", x_label=x_column, y_label=y_column)
+        self._apply_numeric_axis_formatter(x_numeric=True, y_numeric=True)
 
         hexbin = self._axis.hexbin(
             x_values,
@@ -1613,11 +2198,21 @@ class ExploreTab(QWidget):
         colorbar.set_label("Count", fontsize=9)
 
         self._last_scatter_xy = None
+        self._last_scatter_frame = None
         self._last_scatter_columns = None
         self._box_stats_summary_text = None
         self._box_stats_button.setEnabled(False)
         self._add_fit_button.setEnabled(False)
         self._add_contours_button.setEnabled(False)
+        self._manage_fits_button.setEnabled(False)
+        self._fit_overlays = []
+        self._fit_color_index = 0
+        self._scatter_hue_column = None
+        self._scatter_hue_values = []
+        self._fit_selected_hues = set()
+        self._fit_hue_button.setEnabled(False)
+        self._refresh_fit_hue_status()
+        self._apply_plot_limit_overrides()
         self._log_message(f"Generated hexbin plot with x={x_column}, y={y_column}")
 
     def _hexbin_gridsize(self, x_values: np.ndarray, y_values: np.ndarray) -> int | tuple[int, int]:
@@ -1651,12 +2246,183 @@ class ExploreTab(QWidget):
         self._axis.spines["bottom"].set_linewidth(1.1)
         self._axis.tick_params(axis="both", labelsize=10)
 
-    def _reset_axis(self, title: str, x_label: str, y_label: str) -> None:
-        self._axis.clear()
-        self._apply_publication_style()
+    @staticmethod
+    def _format_decimal_from_first_nonzero(value: float) -> str:
+        """Format axis ticks using exactly two significant figures."""
+        if not np.isfinite(value):
+            return ""
+        return format(float(value), ".2g")
+
+    def _apply_numeric_axis_formatter(self, *, x_numeric: bool, y_numeric: bool) -> None:
+        """Apply custom numeric tick formatting only to numeric axes."""
+        formatter = FuncFormatter(lambda value, _position: self._format_decimal_from_first_nonzero(value))
+        if x_numeric:
+            self._axis.xaxis.set_major_formatter(formatter)
+        if y_numeric:
+            self._axis.yaxis.set_major_formatter(formatter)
+
+    def _apply_plot_text_overrides(self) -> None:
+        """Apply title/x-label/y-label overrides (or defaults when no overrides are set)."""
+        title = self._plot_title_override if self._plot_title_override is not None else self._default_plot_title
+        x_label = self._plot_x_label_override if self._plot_x_label_override is not None else self._default_plot_x_label
+        y_label = self._plot_y_label_override if self._plot_y_label_override is not None else self._default_plot_y_label
         self._axis.set_title(title, fontsize=13, fontweight="bold", pad=10)
         self._axis.set_xlabel(x_label, fontsize=11, fontweight="semibold")
         self._axis.set_ylabel(y_label, fontsize=11, fontweight="semibold")
+
+    def _apply_plot_limit_overrides(self) -> None:
+        """Apply user-specified axis-limit overrides if any are set."""
+        has_x_override = self._plot_xmin_override is not None or self._plot_xmax_override is not None
+        has_y_override = self._plot_ymin_override is not None or self._plot_ymax_override is not None
+
+        if has_x_override:
+            self._axis.set_xlim(left=self._plot_xmin_override, right=self._plot_xmax_override)
+        if has_y_override:
+            self._axis.set_ylim(bottom=self._plot_ymin_override, top=self._plot_ymax_override)
+
+    @staticmethod
+    def _parse_optional_float(text: str) -> float | None:
+        stripped = text.strip()
+        if stripped == "":
+            return None
+        return float(stripped)
+
+    def _open_plot_format_dialog(self) -> None:
+        """Open popup to edit plot title, axis labels, and axis limits."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Plot Format")
+        dialog.resize(640, 420)
+        dialog.setModal(False)
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        title = QLabel("Plot Formatting")
+        title.setObjectName("sectionTitle")
+        layout.addWidget(title)
+
+        form = QGridLayout()
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(6)
+
+        title_edit = QLineEdit(dialog)
+        title_edit.setText(self._plot_title_override if self._plot_title_override is not None else self._default_plot_title)
+        form.addWidget(QLabel("Plot title"), 0, 0)
+        form.addWidget(title_edit, 0, 1)
+
+        x_label_edit = QLineEdit(dialog)
+        x_label_edit.setText(self._plot_x_label_override if self._plot_x_label_override is not None else self._default_plot_x_label)
+        form.addWidget(QLabel("X-axis title"), 1, 0)
+        form.addWidget(x_label_edit, 1, 1)
+
+        y_label_edit = QLineEdit(dialog)
+        y_label_edit.setText(self._plot_y_label_override if self._plot_y_label_override is not None else self._default_plot_y_label)
+        form.addWidget(QLabel("Y-axis title"), 2, 0)
+        form.addWidget(y_label_edit, 2, 1)
+
+        x_min_edit = QLineEdit(dialog)
+        x_min_edit.setPlaceholderText("auto")
+        x_min_edit.setText("" if self._plot_xmin_override is None else f"{self._plot_xmin_override:g}")
+        x_max_edit = QLineEdit(dialog)
+        x_max_edit.setPlaceholderText("auto")
+        x_max_edit.setText("" if self._plot_xmax_override is None else f"{self._plot_xmax_override:g}")
+        form.addWidget(QLabel("X min"), 3, 0)
+        form.addWidget(x_min_edit, 3, 1)
+        form.addWidget(QLabel("X max"), 4, 0)
+        form.addWidget(x_max_edit, 4, 1)
+
+        y_min_edit = QLineEdit(dialog)
+        y_min_edit.setPlaceholderText("auto")
+        y_min_edit.setText("" if self._plot_ymin_override is None else f"{self._plot_ymin_override:g}")
+        y_max_edit = QLineEdit(dialog)
+        y_max_edit.setPlaceholderText("auto")
+        y_max_edit.setText("" if self._plot_ymax_override is None else f"{self._plot_ymax_override:g}")
+        form.addWidget(QLabel("Y min"), 5, 0)
+        form.addWidget(y_min_edit, 5, 1)
+        form.addWidget(QLabel("Y max"), 6, 0)
+        form.addWidget(y_max_edit, 6, 1)
+
+        layout.addLayout(form)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        reset_button = QPushButton("Reset")
+        apply_button = QPushButton("Apply")
+        close_button = QPushButton("Close")
+        buttons.addWidget(reset_button)
+        buttons.addWidget(apply_button)
+        buttons.addWidget(close_button)
+        layout.addLayout(buttons)
+
+        def apply_changes() -> None:
+            try:
+                xmin = self._parse_optional_float(x_min_edit.text())
+                xmax = self._parse_optional_float(x_max_edit.text())
+                ymin = self._parse_optional_float(y_min_edit.text())
+                ymax = self._parse_optional_float(y_max_edit.text())
+            except Exception:
+                QMessageBox.warning(dialog, "Invalid value", "Axis limits must be numeric or blank.")
+                return
+
+            if xmin is not None and xmax is not None and xmin >= xmax:
+                QMessageBox.warning(dialog, "Invalid limits", "X min must be less than X max.")
+                return
+            if ymin is not None and ymax is not None and ymin >= ymax:
+                QMessageBox.warning(dialog, "Invalid limits", "Y min must be less than Y max.")
+                return
+
+            title_value = title_edit.text().strip()
+            x_label_value = x_label_edit.text().strip()
+            y_label_value = y_label_edit.text().strip()
+            self._plot_title_override = title_value if title_value != self._default_plot_title else None
+            self._plot_x_label_override = x_label_value if x_label_value != self._default_plot_x_label else None
+            self._plot_y_label_override = y_label_value if y_label_value != self._default_plot_y_label else None
+            self._plot_xmin_override = xmin
+            self._plot_xmax_override = xmax
+            self._plot_ymin_override = ymin
+            self._plot_ymax_override = ymax
+
+            self._apply_plot_text_overrides()
+            self._apply_plot_limit_overrides()
+            self._canvas.draw_idle()
+            self._log_message("Applied plot formatting updates.")
+
+        def reset_changes() -> None:
+            self._plot_title_override = None
+            self._plot_x_label_override = None
+            self._plot_y_label_override = None
+            self._plot_xmin_override = None
+            self._plot_xmax_override = None
+            self._plot_ymin_override = None
+            self._plot_ymax_override = None
+
+            title_edit.setText(self._default_plot_title)
+            x_label_edit.setText(self._default_plot_x_label)
+            y_label_edit.setText(self._default_plot_y_label)
+            x_min_edit.clear()
+            x_max_edit.clear()
+            y_min_edit.clear()
+            y_max_edit.clear()
+
+            self._apply_plot_text_overrides()
+            self._axis.autoscale(True)
+            self._canvas.draw_idle()
+            self._log_message("Reset plot formatting overrides.")
+
+        apply_button.clicked.connect(apply_changes)
+        reset_button.clicked.connect(reset_changes)
+        close_button.clicked.connect(dialog.accept)
+
+        dialog.show()
+
+    def _reset_axis(self, title: str, x_label: str, y_label: str) -> None:
+        self._axis.clear()
+        self._apply_publication_style()
+        self._default_plot_title = title
+        self._default_plot_x_label = x_label
+        self._default_plot_y_label = y_label
+        self._apply_plot_text_overrides()
 
     def _categorical_colors(self, count: int) -> list[str]:
         if count <= 0:
@@ -1699,9 +2465,17 @@ class ExploreTab(QWidget):
         self._box_stats_button.setEnabled(False)
         self._add_contours_button.setEnabled(False)
         self._add_fit_button.setEnabled(False)
+        self._manage_fits_button.setEnabled(False)
         self._export_plot_button.setEnabled(False)
         self._export_data_button.setEnabled(False)
         self._plot_data_subset = None
+        self._fit_overlays = []
+        self._fit_color_index = 0
+        self._scatter_hue_column = None
+        self._scatter_hue_values = []
+        self._fit_selected_hues = set()
+        self._fit_hue_button.setEnabled(False)
+        self._refresh_fit_hue_status()
 
         self._plot_type_combo.setCurrentText("Scatterplot")
 
@@ -1731,6 +2505,11 @@ class ExploreTab(QWidget):
         self._fit_poly_order_spin.setValue(2)
         self._fit_custom_expression_edit.setText("a*x + b")
         self._fit_custom_params_edit.setText("a,b")
+        if self._plot_filter_type_combo.count() > 0:
+            self._plot_filter_type_combo.setCurrentText("(none)")
+        self._plot_filter_value_edit.clear()
+        self._plot_filter_second_value_edit.clear()
+        self._on_plot_filter_type_changed()
         self._update_scatter_fit_controls_visibility()
 
         self._log_message("Plot area and selections reset to defaults.")
@@ -1752,18 +2531,35 @@ class ExploreTab(QWidget):
 
         try:
             output_path = Path(destination)
-            if output_path.suffix.lower() == ".xlsx":
-                self._plot_data_subset.to_excel(output_path, index=False)
+            suffix = output_path.suffix.lower()
+            if suffix not in {".csv", ".xlsx"}:
+                suffix = ".csv"
+                output_path = output_path.with_suffix(suffix)
+
+            data_path = output_path.with_name(f"{output_path.stem}_data{suffix}")
+            stats_path = output_path.with_name(f"{output_path.stem}_stats{suffix}")
+
+            if suffix == ".xlsx":
+                self._plot_data_subset.to_excel(data_path, index=False)
             else:
-                if output_path.suffix == "":
-                    output_path = output_path.with_suffix(".csv")
-                self._plot_data_subset.to_csv(output_path, index=False)
+                self._plot_data_subset.to_csv(data_path, index=False)
+
+            exported_paths = [data_path]
+            if self._fit_overlays:
+                fit_stats = self._fit_stats_dataframe()
+                if not fit_stats.empty:
+                    if suffix == ".xlsx":
+                        fit_stats.to_excel(stats_path, index=False)
+                    else:
+                        fit_stats.to_csv(stats_path, index=False)
+                    exported_paths.append(stats_path)
         except Exception as exc:
             QMessageBox.critical(self, "Export failed", str(exc))
             return
 
-        self._log_message(f"Exported plot data subset to {output_path}")
-        QMessageBox.information(self, "Export complete", f"Saved data to:\n{output_path}")
+        exported_text = "\n".join(str(path) for path in exported_paths)
+        self._log_message(f"Exported plot data files:\n{exported_text}")
+        QMessageBox.information(self, "Export complete", f"Saved files:\n{exported_text}")
 
     def _export_new_table(self) -> None:
         """Export the current derived/new table to CSV or Excel."""

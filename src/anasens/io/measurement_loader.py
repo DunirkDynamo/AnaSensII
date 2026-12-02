@@ -20,7 +20,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Iterator
 
 import pandas as pd
 
@@ -41,7 +41,7 @@ class FilenameQualifierParser:
     Example:
            A filename like ``2025-01-01_batch-Control-36s_RAW.csv`` can be parsed into
            a qualifier dictionary containing ``Date``, ``Label``, and
-        ``Timestamp``.
+        ``CurveIndex``.
     """
 
     def parse(self, file_name: str) -> dict[str, object]:
@@ -52,32 +52,32 @@ class FilenameQualifierParser:
 
         Returns:
             dict[str, object]: Parsed qualifiers. Missing or malformed parts
-            fall back to empty strings and ``0.0`` timestamps.
+            fall back to empty strings and ``0`` curve indices.
         """
         # Split the filename into legacy date and qualifier segments.
         parts = file_name.split("_")
         if len(parts) < 2:
-            return {"Date": "", "Label": "", "Timestamp": 0.0}
+            return {"Date": "", "Label": "", "CurveIndex": 0}
 
         # Parse the expected qualifier segment ``legacy-tag-Label-Time`` and keep only
-        # the label and timestamp fields still used by the native pipeline.
+        # the label and curve-index proxy fields still used by the pipeline.
         subparts = parts[1].split("-")
         if len(subparts) < 3:
-            return {"Date": parts[0], "Label": "", "Timestamp": 0.0}
+            return {"Date": parts[0], "Label": "", "CurveIndex": 0}
 
-        timestamp_text = subparts[2]
-        if timestamp_text.endswith("s"):
-            timestamp_text = timestamp_text[:-1]
+        curve_text = subparts[2]
+        if curve_text.endswith("s"):
+            curve_text = curve_text[:-1]
 
         try:
-            timestamp_value = float(timestamp_text)
+            curve_value = float(curve_text)
         except ValueError:
-            timestamp_value = 0.0
+            curve_value = 0.0
 
         return {
             "Date": parts[0],
             "Label": subparts[1],
-            "Timestamp": timestamp_value,
+            "CurveIndex": int(curve_value),
         }
 
 
@@ -91,6 +91,38 @@ class CsvMeasurementLoader:
     """
 
     qualifier_parser: FilenameQualifierParser = field(default_factory=FilenameQualifierParser)
+
+    def iter_measurements(self, input_folder: Path, analysis_mode: str) -> Iterator[Measurement]:
+        """Yield legacy CSV measurements one at a time.
+
+        Args:
+            input_folder: Root directory for CSV inputs.
+            analysis_mode: ``"single"`` for one measurement directory,
+                ``"batch"`` for a directory containing measurement subfolders.
+
+        Yields:
+            Measurement: Next normalized measurement.
+
+        Raises:
+            ConfigurationError: If the input path or mode is invalid.
+        """
+        if not input_folder.exists() or not input_folder.is_dir():
+            raise ConfigurationError(f"Input path is not a directory: {input_folder}")
+
+        if analysis_mode == "single":
+            yield self._load_one_measurement(input_folder, input_folder.name)
+            return
+
+        if analysis_mode == "batch":
+            subfolders = sorted([path for path in input_folder.iterdir() if path.is_dir()])
+            if not subfolders:
+                raise ConfigurationError("Batch mode requires subfolders, each containing CSV sweeps.")
+
+            for folder in subfolders:
+                yield self._load_one_measurement(folder, folder.name)
+            return
+
+        raise ConfigurationError(f"Unsupported analysis mode: {analysis_mode}")
 
     def load_measurements(self, input_folder: Path, analysis_mode: str) -> list[Measurement]:
         """Load measurements from a legacy CSV directory structure.
@@ -106,23 +138,7 @@ class CsvMeasurementLoader:
         Raises:
             ConfigurationError: If the input path or mode is invalid.
         """
-        if not input_folder.exists() or not input_folder.is_dir():
-            raise ConfigurationError(f"Input path is not a directory: {input_folder}")
-
-        if analysis_mode == "single":
-            return [self._load_one_measurement(input_folder, input_folder.name)]
-
-        if analysis_mode == "batch":
-            measurements: list[Measurement] = []
-            subfolders = sorted([path for path in input_folder.iterdir() if path.is_dir()])
-            if not subfolders:
-                raise ConfigurationError("Batch mode requires subfolders, each containing CSV sweeps.")
-
-            for folder in subfolders:
-                measurements.append(self._load_one_measurement(folder, folder.name))
-            return measurements
-
-        raise ConfigurationError(f"Unsupported analysis mode: {analysis_mode}")
+        return list(self.iter_measurements(input_folder, analysis_mode))
 
     def _load_one_measurement(self, folder: Path, measurement_name: str) -> Measurement:
         """Load one legacy CSV measurement folder.
@@ -169,6 +185,56 @@ class SessionMeasurementLoader:
 
     pssession_service: PSSessionConversionService = field(default_factory=PSSessionConversionService)
 
+    def iter_from_json_path(self, input_path: Path, analysis_mode: str) -> Iterator[Measurement]:
+        """Yield measurements lazily from extracted JSON payload files.
+
+        Args:
+            input_path: JSON file path or directory of JSON files.
+            analysis_mode: ``"single"`` or ``"batch"``.
+
+        Yields:
+            Measurement: Next parsed and normalized measurement.
+        """
+        if analysis_mode == "single":
+            payload = self._load_single_json_payload(input_path)
+            source_stem = self._source_stem_for_path(input_path)
+            yield from self._iter_payload_measurements(payload, source_stem)
+            return
+
+        if analysis_mode == "batch":
+            json_files = self._resolve_batch_files(input_path, suffixes=(".json",))
+            for json_file in json_files:
+                payload = self._load_single_json_payload(json_file)
+                yield from self._iter_payload_measurements(payload, json_file.stem)
+            return
+
+        raise ConfigurationError(f"Unsupported analysis mode: {analysis_mode}")
+
+    def iter_from_pssession_path(self, input_path: Path, analysis_mode: str) -> Iterator[Measurement]:
+        """Yield measurements lazily from direct ``.pssession`` files.
+
+        Args:
+            input_path: Pssession file path or directory of pssession files.
+            analysis_mode: ``"single"`` or ``"batch"``.
+
+        Yields:
+            Measurement: Next parsed and normalized measurement.
+        """
+        if analysis_mode == "single":
+            payload = self._parse_single_pssession_payload(input_path)
+            source_stem = self._source_stem_for_path(input_path)
+            yield from self._iter_payload_measurements(payload, source_stem)
+            return
+
+        if analysis_mode == "batch":
+            session_files = self._resolve_batch_files(input_path, suffixes=(".pssession",))
+            for session_file in session_files:
+                payload = self._parse_single_pssession_payload(session_file)
+                yield from self._iter_payload_measurements(payload, session_file.stem)
+            return
+
+        raise ConfigurationError(f"Unsupported analysis mode: {analysis_mode}")
+
     def load_from_json_path(self, input_path: Path, analysis_mode: str) -> list[Measurement]:
         """Load measurements from extracted JSON payload files.
 
@@ -179,20 +245,7 @@ class SessionMeasurementLoader:
         Returns:
             list[Measurement]: Parsed and normalized measurements.
         """
-        if analysis_mode == "single":
-            payload = self._load_single_json_payload(input_path)
-            source_stem = self._source_stem_for_path(input_path)
-            return self._payload_to_measurements(payload, source_stem)
-
-        if analysis_mode == "batch":
-            json_files = self._resolve_batch_files(input_path, suffixes=(".json",))
-            measurements: list[Measurement] = []
-            for json_file in json_files:
-                payload = self._load_single_json_payload(json_file)
-                measurements.extend(self._payload_to_measurements(payload, json_file.stem))
-            return measurements
-
-        raise ConfigurationError(f"Unsupported analysis mode: {analysis_mode}")
+        return list(self.iter_from_json_path(input_path, analysis_mode))
 
     def load_from_pssession_path(self, input_path: Path, analysis_mode: str) -> list[Measurement]:
         """Load measurements from direct ``.pssession`` files.
@@ -204,20 +257,7 @@ class SessionMeasurementLoader:
         Returns:
             list[Measurement]: Parsed and normalized measurements.
         """
-        if analysis_mode == "single":
-            payload = self._parse_single_pssession_payload(input_path)
-            source_stem = self._source_stem_for_path(input_path)
-            return self._payload_to_measurements(payload, source_stem)
-
-        if analysis_mode == "batch":
-            session_files = self._resolve_batch_files(input_path, suffixes=(".pssession",))
-            measurements: list[Measurement] = []
-            for session_file in session_files:
-                payload = self._parse_single_pssession_payload(session_file)
-                measurements.extend(self._payload_to_measurements(payload, session_file.stem))
-            return measurements
-
-        raise ConfigurationError(f"Unsupported analysis mode: {analysis_mode}")
+        return list(self.iter_from_pssession_path(input_path, analysis_mode))
 
     def _load_single_json_payload(self, input_path: Path) -> dict[str, Any]:
         """Load one JSON payload object.
@@ -314,24 +354,40 @@ class SessionMeasurementLoader:
         Returns:
             list[Measurement]: Normalized measurement list.
         """
+        return list(self._iter_payload_measurements(payload, source_stem))
+
+    def _iter_payload_measurements(self, payload: dict[str, Any], source_stem: str) -> Iterator[Measurement]:
+        """Yield measurements from a canonical payload one at a time.
+
+        Args:
+            payload: Canonical payload with ``measurements`` list.
+            source_stem: Source stem used for stable naming.
+
+        Yields:
+            Measurement: Next normalized measurement from the payload.
+
+        Raises:
+            ConfigurationError: If no valid measurement payloads exist.
+        """
         raw_measurements = payload.get("measurements", [])
         if not isinstance(raw_measurements, list) or not raw_measurements:
             raise ConfigurationError("Payload does not contain any measurements.")
 
-        measurements: list[Measurement] = []
+        emitted = 0
         for index, raw_measurement in enumerate(raw_measurements):
             if not isinstance(raw_measurement, dict):
                 continue
 
             measurement_name = self._build_measurement_name(raw_measurement, source_stem, index)
             sweeps = self._measurement_to_sweeps(raw_measurement, source_stem, index)
-            if sweeps:
-                measurements.append(Measurement(measurement_name=measurement_name, sweeps=sweeps))
+            if not sweeps:
+                continue
 
-        if not measurements:
+            emitted += 1
+            yield Measurement(measurement_name=measurement_name, sweeps=sweeps)
+
+        if emitted == 0:
             raise ConfigurationError("No valid measurement objects could be created from payload.")
-
-        return measurements
 
     def _measurement_to_sweeps(
         self,
@@ -367,12 +423,12 @@ class SessionMeasurementLoader:
                     continue
                 potential = self._to_float_list(curve.get("potential", []))
                 current = self._to_float_list(curve.get("current", []))
-                curve_index = int(curve.get("curve_index", len(sweep_candidates)))
+                curve_index = int(curve.get("curve_index", len(sweep_candidates))) + 1
                 sweep_candidates.append((potential, current, curve_index))
         else:
             potential = self._to_float_list(raw_measurement.get("potential", []))
             current = self._to_float_list(raw_measurement.get("current", []))
-            sweep_candidates.append((potential, current, 0))
+            sweep_candidates.append((potential, current, 1))
 
         sweeps: list[SweepData] = []
         for potential, current, curve_index in sweep_candidates:
@@ -389,19 +445,16 @@ class SessionMeasurementLoader:
                 }
             )
 
-            # Use a deterministic scan order so ordering remains stable even
-            # when time metadata is absent or non-numeric.
-            scan_order = measurement_order * 1000 + curve_index
+            # Use a deterministic sweep order based on curve_index so ordering
+            # remains stable even when time metadata is absent or non-numeric.
             qualifiers = {
                 "Date": date_text,
                 "Label": label,
-                "Timestamp": float(scan_order),
                 "SourceTime": time_text,
-                "MeasurementIndex": measurement_order,
+                "sweep": measurement_order + 1,
                 "CurveIndex": curve_index,
                 "MeasurementTitle": title,
                 "SourceStem": source_stem,
-                "ScanOrder": scan_order,
             }
 
             sweeps.append(
@@ -491,6 +544,41 @@ class MeasurementLoader:
     csv_loader: CsvMeasurementLoader = field(default_factory=CsvMeasurementLoader)
     session_loader: SessionMeasurementLoader = field(default_factory=SessionMeasurementLoader)
 
+    def iter_measurements(
+        self,
+        input_path: Path,
+        analysis_mode: str,
+        input_source: InputSource,
+    ) -> Iterator[Measurement]:
+        """Yield measurements lazily based on selected input source.
+
+        Args:
+            input_path: File or directory selected in the UI.
+            analysis_mode: ``"single"`` or ``"batch"``.
+            input_source: ``"legacy_csv"``, ``"json"``, or ``"pssession"``.
+
+        Yields:
+            Measurement: Next source-normalized measurement object.
+
+        Raises:
+            ConfigurationError: If source/mode/path combination is unsupported.
+        """
+        if input_source == "legacy_csv":
+            if not input_path.is_dir():
+                raise ConfigurationError("Legacy CSV mode expects a directory input path.")
+            yield from self.csv_loader.iter_measurements(input_path, analysis_mode)
+            return
+
+        if input_source == "json":
+            yield from self.session_loader.iter_from_json_path(input_path, analysis_mode)
+            return
+
+        if input_source == "pssession":
+            yield from self.session_loader.iter_from_pssession_path(input_path, analysis_mode)
+            return
+
+        raise ConfigurationError(f"Unsupported input source: {input_source}")
+
     def load_measurements(self, input_path: Path, analysis_mode: str, input_source: InputSource) -> list[Measurement]:
         """Dispatch measurement loading based on selected input source.
 
@@ -505,15 +593,4 @@ class MeasurementLoader:
         Raises:
             ConfigurationError: If source/mode/path combination is unsupported.
         """
-        if input_source == "legacy_csv":
-            if not input_path.is_dir():
-                raise ConfigurationError("Legacy CSV mode expects a directory input path.")
-            return self.csv_loader.load_measurements(input_path, analysis_mode)
-
-        if input_source == "json":
-            return self.session_loader.load_from_json_path(input_path, analysis_mode)
-
-        if input_source == "pssession":
-            return self.session_loader.load_from_pssession_path(input_path, analysis_mode)
-
-        raise ConfigurationError(f"Unsupported input source: {input_source}")
+        return list(self.iter_measurements(input_path, analysis_mode, input_source))

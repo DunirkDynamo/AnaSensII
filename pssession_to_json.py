@@ -162,9 +162,12 @@ class MeasurementExtractor:
         measurement: dict[str, Any],
         index: int,
     ) -> dict[str, Any]:
-        """Extract one measurement's metadata and point arrays."""
+        """Extract one measurement's metadata and value arrays."""
         title = self._pick(measurement, "title", "Title")
         method_text = self._pick(measurement, "method", "Method")
+        device_fw = self._pick(measurement, "DeviceFW", "devicefw")
+        device_serial = self._pick(measurement, "DeviceSerial", "deviceserial")
+        device_used = self._pick(measurement, "DeviceUsed", "deviceused")
 
         dataset = self._pick(measurement, "dataset", "DataSet", default={})
         values = self._pick(dataset, "values", "Values", default=[])
@@ -179,6 +182,9 @@ class MeasurementExtractor:
             "method": method_text,
             "time": self._extract_time_from_method(method_text),
             "scan_rate": self._extract_scan_rate(method_text),
+            "device_fw": device_fw,
+            "device_serial": device_serial,
+            "device_used": device_used,
             "units": {
                 "potential": potential_unit,
                 "current": current_unit,
@@ -236,7 +242,7 @@ class MeasurementExtractor:
         return potential, current, potential_unit, current_unit
 
     def _extract_curves(self, curves_section: Any) -> list[dict[str, Any]]:
-        """Extract curve arrays from Curves blocks (multi-curve sessions)."""
+        """Extract curve-level arrays and tags from Curves blocks."""
         curves: list[dict[str, Any]] = []
 
         if not isinstance(curves_section, list):

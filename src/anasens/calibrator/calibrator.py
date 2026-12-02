@@ -31,7 +31,8 @@ class DataTableCalibrator:
         """Pair analyte and control rows and compute calibration values.
 
         Args:
-            dataframe: Extracted-parameters table containing at least the grouping column and peak_heights.
+            dataframe: Extracted-parameters table containing at least the grouping column and the selected
+                peak-height column.
             request: Fully specified calibration request.
 
         Returns:
@@ -46,7 +47,8 @@ class DataTableCalibrator:
             ...     analyte_label="Analyte",
             ...     control_label="Control",
             ...     method="subcal",
-            ...     match_filters=["MeasurementName", "CurveIndex"],
+                    ...     peak_height_column="peak_heights",
+                    ...     match_filters=["CurveIndex"],
             ... )
             >>> result = DataTableCalibrator().calibrate(df, request)
             >>> "subcal" in result.result_table.columns
@@ -59,6 +61,7 @@ class DataTableCalibrator:
         control_rows = dataframe[dataframe[request.group_column] == request.control_label]
 
         # Build one output record per analyte row after best-effort matching.
+        source_columns = dataframe.columns.tolist()
         records: list[dict] = []
         for _, analyte_row in analyte_rows.iterrows():
             # Start with all control rows, then constrain by requested match filters.
@@ -70,29 +73,32 @@ class DataTableCalibrator:
             if len(matched) != 1:
                 # Non-unique or missing match cannot be calibrated deterministically.
                 calibrated_value = np.nan
-                control_height = np.nan
+                control_row = None
             else:
-                control_height = float(matched.iloc[0]["peak_heights"])
-                analyte_height = float(analyte_row["peak_heights"])
+                control_row = matched.iloc[0]
+                control_height = float(control_row[request.peak_height_column])
+                analyte_height = float(analyte_row[request.peak_height_column])
                 calibrated_value = self._apply_method(analyte_height, control_height, request.method)
 
             record: dict = {
-                # Echo grouping metadata for traceable calibration rows.
-                request.group_column: analyte_row[request.group_column],
                 "Analyte": request.analyte_label,
-                "Control": request.control_label,
-                f"peak_heights_{request.analyte_label}": float(analyte_row["peak_heights"]),
-                f"peak_heights_{request.control_label}": control_height,
+                "Calibrant": request.control_label,
                 request.method: calibrated_value,
             }
+
             for column in request.match_filters:
                 record[column] = analyte_row[column]
-            if "Timestamp" in analyte_row.index:
-                record["Timestamp"] = analyte_row["Timestamp"]
+
+            for column in source_columns:
+                if column in request.match_filters:
+                    continue
+                record[f"{column}_analyte"] = analyte_row[column]
+                record[f"{column}_calibrant"] = np.nan if control_row is None else control_row[column]
+
             records.append(record)
 
         result_table = pd.DataFrame(records)
-        result_table = self._order_columns(result_table, request)
+        result_table = self._order_columns(result_table, request, source_columns)
 
         return CalibrationResult(
             result_table=result_table,
@@ -112,7 +118,7 @@ class DataTableCalibrator:
         Raises:
             ValueError: If required columns or values are missing.
         """
-        required = {request.group_column, "peak_heights"}
+        required = {request.group_column, request.peak_height_column}
         missing = required - set(dataframe.columns)
         if missing:
             raise ValueError(f"DataFrame is missing required columns: {missing}")
@@ -136,16 +142,27 @@ class DataTableCalibrator:
             return analyte / control if control != 0 else np.nan
         raise ValueError(f"Unsupported calibration method: {method}")
 
-    def _order_columns(self, table: pd.DataFrame, request: CalibrationRequest) -> pd.DataFrame:
+    def _order_columns(
+        self,
+        table: pd.DataFrame,
+        request: CalibrationRequest,
+        source_columns: list[str],
+    ) -> pd.DataFrame:
         """Order output columns for readability and downstream consistency."""
-        preferred_order = (
-            [request.group_column]
-            + request.match_filters
-            + ["Timestamp", "Analyte", "Control",
-               f"peak_heights_{request.analyte_label}",
-               f"peak_heights_{request.control_label}",
-               request.method]
-        )
+        preferred_order: list[str] = [
+            *[column for column in request.match_filters if column in table.columns],
+            "Analyte",
+            "Calibrant",
+        ]
+
+        for column in source_columns:
+            if column in request.match_filters:
+                continue
+            preferred_order.append(f"{column}_analyte")
+            preferred_order.append(f"{column}_calibrant")
+
+        preferred_order.append(request.method)
+
         ordered = [col for col in preferred_order if col in table.columns]
         remaining = [col for col in table.columns if col not in ordered]
         return table[ordered + remaining]
